@@ -988,5 +988,8 @@ public class SpatialScreenSettingsScreen extends Screen {
     public void onClose() {
         Minecraft.getInstance().gui.setScreen(null);
         SpatialSessionManager.markDirty();
+        if (this.targetScreen != null) {
+            com.example.spatialweb.network.SpatialClientNetworking.sendUpdateTransform(this.targetScreen);
+        }
     }
 }

@@ -539,6 +539,8 @@ public class SpatialScreen {
             if (this.isFollowingPlayer && client.player != null) {
                 this.followOffset = this.position.subtract(client.player.position());
             }
+            SpatialSessionManager.markDirty();
+            com.example.spatialweb.network.SpatialClientNetworking.sendThrottledUpdateTransform(this);
         }
     }
 
@@ -626,6 +628,7 @@ public class SpatialScreen {
             && System.currentTimeMillis() - lastRotationActivityMs >= ROTATION_IDLE_TIMEOUT_MS) {
             currentRotAxis = RotAxis.NONE;
             axisDeltaDeg = 0.0f;
+            com.example.spatialweb.network.SpatialClientNetworking.sendUpdateTransform(this);
         }
 
         boolean canShowHandles = !isClosing && screenLifeProgress > 0.65f;
@@ -878,6 +881,8 @@ public class SpatialScreen {
         if (currentRotAxis != RotAxis.NONE) {
             axisBaselineDeg = getActiveAxisAngle();
             lastRotationActivityMs = System.currentTimeMillis();
+        } else {
+            com.example.spatialweb.network.SpatialClientNetworking.sendUpdateTransform(this);
         }
     }
 
@@ -916,6 +921,7 @@ public class SpatialScreen {
             default -> {}
         }
         updateRotationFromAngles();
+        com.example.spatialweb.network.SpatialClientNetworking.sendThrottledUpdateTransform(this);
     }
 
     public void updateRotationFromAngles() {
@@ -1102,6 +1108,7 @@ public class SpatialScreen {
             }
         }
         SpatialSessionManager.markDirty();
+        com.example.spatialweb.network.SpatialClientNetworking.sendThrottledUpdateTransform(this);
     }
 
     public void toggleFollowMode() {
@@ -1115,6 +1122,7 @@ public class SpatialScreen {
             this.followOffset = null;
         }
         SpatialSessionManager.markDirty();
+        com.example.spatialweb.network.SpatialClientNetworking.sendThrottledUpdateTransform(this);
     }
 
     public void updateFollow(Vec3 playerPos, float dt) {

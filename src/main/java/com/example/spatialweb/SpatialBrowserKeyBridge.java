@@ -129,6 +129,74 @@ public final class SpatialBrowserKeyBridge {
               return { closed: false, focus() {}, blur() {}, close() {}, postMessage() {}, location: { href: url } };
             };
           } catch (e) {}
+
+          // 1. YouTube & Web Video Instant Ad Fast-Forward & Skip
+          setInterval(() => {
+            try {
+              const ad = document.querySelector('.ad-showing, .ad-interrupting');
+              const v = document.querySelector('video');
+              if (ad && v) {
+                v.muted = true;
+                v.playbackRate = 16.0;
+                if (Number.isFinite(v.duration) && v.duration > 0) {
+                  v.currentTime = v.duration;
+                }
+              }
+              const skipBtn = document.querySelector(
+                '.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button-slot button, button.ytp-ad-skip-button'
+              );
+              if (skipBtn) skipBtn.click();
+              const overlayClose = document.querySelector('.ytp-ad-overlay-close-button');
+              if (overlayClose) overlayClose.click();
+            } catch (e) {}
+          }, 200);
+
+          // 2. Play / Pause / Seek / Periodic sync reporter
+          let lastReportedTime = -1.0;
+          let lastReportedSig = '';
+
+          function reportMedia(action, v) {
+            if (!v) v = document.querySelector('video');
+            if (!v || isNaN(v.currentTime)) return;
+            if (document.querySelector('.ad-showing, .ad-interrupting')) return;
+            if (window.__spatialApplyingRemoteMedia) return;
+            const curTime = Math.round(v.currentTime * 100) / 100;
+            const isPaused = v.paused ? 1 : 0;
+            const sig = action + ':' + isPaused + ':' + curTime;
+            if (sig === lastReportedSig && action !== 'seek') return;
+            lastReportedSig = sig;
+            lastReportedTime = curTime;
+            console.debug('__SPATIAL_MEDIA__:' + action + ':' + isPaused + ':' + curTime);
+          }
+
+          document.addEventListener('play', (e) => {
+            if (e.target && e.target.tagName === 'VIDEO') {
+              setTimeout(() => reportMedia('play', e.target), 60);
+            }
+          }, true);
+
+          document.addEventListener('pause', (e) => {
+            if (e.target && e.target.tagName === 'VIDEO') {
+              setTimeout(() => reportMedia('pause', e.target), 60);
+            }
+          }, true);
+
+          document.addEventListener('seeked', (e) => {
+            if (e.target && e.target.tagName === 'VIDEO') {
+              setTimeout(() => reportMedia('seek', e.target), 60);
+            }
+          }, true);
+
+          setInterval(() => {
+            const v = document.querySelector('video');
+            if (v && !v.paused && !document.querySelector('.ad-showing, .ad-interrupting') && !window.__spatialApplyingRemoteMedia) {
+              const curTime = Math.round(v.currentTime * 10) / 10;
+              if (Math.abs(curTime - lastReportedTime) >= 1.5) {
+                lastReportedTime = curTime;
+                console.debug('__SPATIAL_MEDIA__:tick:0:' + curTime);
+              }
+            }
+          }, 2000);
         })();
         """;
 
@@ -757,6 +825,13 @@ public final class SpatialBrowserKeyBridge {
                                 mc.execute(() -> SpatialManager.onBrowserTextInputFocus(cefBrowser, false));
                             }
                             return Boolean.TRUE;
+                        } else if (msg != null && msg.startsWith("__SPATIAL_MEDIA__:")) {
+                            Minecraft mc = Minecraft.getInstance();
+                            if (mc != null) {
+                                String data = msg.substring("__SPATIAL_MEDIA__:".length());
+                                mc.execute(() -> SpatialManager.onBrowserMediaState(cefBrowser, data));
+                            }
+                            return Boolean.TRUE;
                         }
                         return Boolean.FALSE;
                     } else if ("onAddressChange".equals(name) && args != null && args.length >= 3) {
@@ -958,6 +1033,45 @@ public final class SpatialBrowserKeyBridge {
             cutoffFreq
         );
         executeMainFrameJavaScript(browser, call, "spatialweb://spatial-audio");
+    }
+
+    public static void applyRemoteMediaState(MCEFBrowser browser, String action, boolean paused, double time) {
+        if (browser == null) return;
+        boolean isTick = "tick".equals(action);
+        String js = String.format(
+            java.util.Locale.ROOT,
+            """
+            (() => {
+              window.__spatialApplyingRemoteMedia = true;
+              try {
+                const v = document.querySelector('video');
+                if (v) {
+                  const ad = document.querySelector('.ad-showing, .ad-interrupting');
+                  if (ad) {
+                    v.muted = true;
+                    v.playbackRate = 16.0;
+                    if (Number.isFinite(v.duration)) v.currentTime = v.duration;
+                    const btn = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
+                    if (btn) btn.click();
+                  }
+                  const diff = Math.abs(v.currentTime - %.3f);
+                  const threshold = %b ? 1.2 : 0.45;
+                  if (diff > threshold) {
+                    v.currentTime = %.3f;
+                  }
+                  if (%b) {
+                    if (!v.paused) v.pause();
+                  } else {
+                    if (v.paused) v.play().catch(() => {});
+                  }
+                }
+              } catch (e) {}
+              setTimeout(() => { window.__spatialApplyingRemoteMedia = false; }, 350);
+            })();
+            """,
+            time, isTick, time, paused
+        );
+        executeMainFrameJavaScript(browser, js, "spatialweb://media-sync");
     }
 
     public static void loadUrl(MCEFBrowser browser, String url) {

@@ -297,6 +297,23 @@ public class SpatialServerManager {
             case REQUEST_SYNC -> {
                 syncPlayer(player, server);
             }
+            case SYNC_MEDIA -> {
+                if (payload.screenId() == null) return;
+                ServerSpatialScreen screen = SCREENS.get(payload.screenId());
+                if (screen == null) return;
+                if (screen.isLocked && !isOwnerOrOp(player, screen.ownerUuid)) {
+                    return;
+                }
+                SpatialS2CPayload s2c = new SpatialS2CPayload(
+                    SpatialS2CPayload.Action.SYNC_MEDIA,
+                    false,
+                    payload.strData(),
+                    screen.id,
+                    null,
+                    null
+                );
+                broadcastToDimension(server, dim, s2c, player);
+            }
         }
     }
 

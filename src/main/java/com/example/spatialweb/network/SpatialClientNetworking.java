@@ -107,6 +107,11 @@ public class SpatialClientNetworking {
                     client.player.sendOverlayMessage(Component.literal(payload.message()));
                 }
             }
+            case SYNC_MEDIA -> {
+                if (payload.targetScreenId() != null && payload.message() != null) {
+                    SpatialManager.syncMediaFromServer(payload.targetScreenId(), payload.message());
+                }
+            }
         }
     }
 
@@ -267,5 +272,21 @@ public class SpatialClientNetworking {
         );
         ClientPlayNetworking.send(payload);
         System.out.println("[SpatialWeb Client] Sent REQUEST_SYNC packet to server");
+    }
+
+    public static void sendMediaSync(UUID screenId, String mediaData) {
+        if (!ClientPlayNetworking.canSend(SpatialC2SPayload.TYPE)) return;
+        serverAvailable = true;
+        SpatialC2SPayload payload = new SpatialC2SPayload(
+            SpatialC2SPayload.Action.SYNC_MEDIA,
+            screenId,
+            mediaData,
+            0, 0, 0,
+            0, 0, 0,
+            0, 0,
+            false,
+            0, 0, 0
+        );
+        ClientPlayNetworking.send(payload);
     }
 }

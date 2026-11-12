@@ -592,6 +592,39 @@ public class SpatialManager {
             if (screen.browser == cefBrowser) {
                 screen.currentUrl = url;
                 screen.forceSpatialAudioSync();
+                if (com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable() && screen.canLocalPlayerModify()) {
+                    com.example.spatialweb.network.SpatialClientNetworking.sendNavigateUrl(screen.id, url);
+                }
+                return;
+            }
+        }
+    }
+
+    public static void onBrowserMediaState(Object cefBrowser, String data) {
+        if (cefBrowser == null || data == null) return;
+        for (SpatialScreen screen : SCREENS) {
+            if (screen.browser == cefBrowser) {
+                if (!screen.canLocalPlayerModify()) return;
+                com.example.spatialweb.network.SpatialClientNetworking.sendMediaSync(screen.getId(), data);
+                return;
+            }
+        }
+    }
+
+    public static void syncMediaFromServer(java.util.UUID id, String data) {
+        for (SpatialScreen s : SCREENS) {
+            if (s.id.equals(id) && s.browser != null) {
+                try {
+                    String[] parts = data.split(":");
+                    if (parts.length >= 3) {
+                        String action = parts[0];
+                        boolean paused = "1".equals(parts[1]);
+                        double time = Double.parseDouble(parts[2]);
+                        SpatialBrowserKeyBridge.applyRemoteMediaState(s.browser, action, paused, time);
+                    }
+                } catch (Throwable t) {
+                    t.printStackTrace();
+                }
                 return;
             }
         }
@@ -608,6 +641,7 @@ public class SpatialManager {
 
         if (screen.currentRotAxis != SpatialScreen.RotAxis.NONE) {
             screen.rotateOnActiveAxis((float) (verticalAmount * 7.5));
+            com.example.spatialweb.network.SpatialClientNetworking.sendThrottledUpdateTransform(screen);
             return true;
         }
 
@@ -615,6 +649,7 @@ public class SpatialManager {
             || currentHit.zone() == SpatialScreen.HitZone.MINIMIZE_BAR
             || currentHit.zone() == SpatialScreen.HitZone.FOLLOW_BUTTON) {
             screen.adjustDistanceAlongLook(verticalAmount * 0.35);
+            com.example.spatialweb.network.SpatialClientNetworking.sendThrottledUpdateTransform(screen);
             return true;
         }
 
