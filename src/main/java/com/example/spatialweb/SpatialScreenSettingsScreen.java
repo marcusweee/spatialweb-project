@@ -906,9 +906,10 @@ public class SpatialScreenSettingsScreen extends Screen {
     }
 
     private void applyUrlAndClose() {
-        if (this.urlBox != null) {
+        if (this.urlBox != null && !this.targetScreen.isStreamViewer) {
             String entered = this.urlBox.getValue().trim();
-            if (!entered.isEmpty() && !entered.equals(this.targetScreen.currentUrl)) {
+            String current = this.targetScreen.getCurrentUrl();
+            if (!entered.isEmpty() && !SpatialScreen.isSamePageOrVideo(entered, current)) {
                 this.targetScreen.loadUrl(entered);
             }
         }
@@ -1040,8 +1041,7 @@ public class SpatialScreenSettingsScreen extends Screen {
     public boolean keyPressed(KeyEvent event) {
         if (this.urlBox != null && this.urlBox.isFocused()) {
             if (event.key() == InputConstants.KEY_RETURN || event.key() == InputConstants.KEY_NUMPADENTER) {
-                this.targetScreen.loadUrl(this.urlBox.getValue());
-                this.onClose();
+                applyUrlAndClose();
                 return true;
             }
         }

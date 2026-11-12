@@ -36,10 +36,33 @@ public class SpatialScreen {
     public com.mojang.renderpearl.api.textures.GpuTextureView streamTextureView;
 
     public com.mojang.renderpearl.api.textures.GpuTextureView getActiveTextureView() {
-        if (this.isStreamViewer && this.streamTextureView != null) {
+        if (this.isStreamViewer) {
+            if (this.streamTextureView != null) {
+                return this.streamTextureView;
+            }
+            // Stream frame hasn't arrived yet; retain browser view so screen doesn't go blank
+            return (this.browser != null) ? this.browser.getTextureView() : null;
+        }
+        if (this.browser != null) {
+            var browserView = this.browser.getTextureView();
+            if (browserView != null) {
+                // Browser is ready and painting! Safely dispose of lingering stream texture
+                if (this.streamTextureView != null) {
+                    try { this.streamTextureView.close(); } catch (Throwable ignored) {}
+                    this.streamTextureView = null;
+                }
+                if (this.streamTexture != null) {
+                    try { this.streamTexture.close(); } catch (Throwable ignored) {}
+                    this.streamTexture = null;
+                }
+                return browserView;
+            }
+        }
+        // Browser is still initializing; retain last stream frame so screen never disappears!
+        if (this.streamTextureView != null) {
             return this.streamTextureView;
         }
-        return (this.browser != null) ? this.browser.getTextureView() : null;
+        return null;
     }
 
     public boolean hasActiveTexture() {
@@ -277,6 +300,7 @@ public class SpatialScreen {
     }
 
     public void loadUrl(String rawInput, boolean syncToServer) {
+        if (this.isClosing || this.isFullyClosed()) return;
         String normalized = normalizeUrl(rawInput);
         if (normalized.isEmpty()) return;
 
@@ -285,10 +309,7 @@ public class SpatialScreen {
             this.lastSyncedUrl = normalized;
             if (!this.isStreamBroadcasting) {
                 this.isStreamViewer = true;
-                if (this.browser != null) {
-                    try { this.browser.close(); } catch (Throwable ignored) {}
-                    this.browser = null;
-                }
+                // Note: Defer closing browser until first stream frame arrives to prevent blank frame
                 SpatialStreamManager.startReceiving(this, normalized);
             }
             if (syncToServer && com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable() && canLocalPlayerModify()) {
@@ -313,6 +334,22 @@ public class SpatialScreen {
                 this.lastSentAudioGain = -1.0f;
             }
             return;
+        }
+
+        if (this.browser != null) {
+            String currentLiveUrl = SpatialBrowserKeyBridge.getUrl(this.browser);
+            if (isSamePageOrVideo(currentLiveUrl, normalized)) {
+                // Broadcaster or local player already rendering this page/video!
+                // Do NOT reload or interrupt playback; simply update state and sync to server.
+                if (syncToServer && com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable() && canLocalPlayerModify()) {
+                    com.example.spatialweb.network.SpatialClientNetworking.sendNavigateUrl(this.id, normalized);
+                } else if (!syncToServer) {
+                    // Already synced from remote server
+                } else {
+                    SpatialSessionManager.markDirty();
+                }
+                return;
+            }
         }
 
         if (this.browser == null) {
@@ -1324,12 +1361,16 @@ public class SpatialScreen {
     }
 
     public void close() {
-        if (browser != null) browser.close();
+        this.isClosing = true;
         if (isStreamBroadcasting) {
             SpatialStreamManager.stopBroadcasting(this);
         }
         if (isStreamViewer) {
             SpatialStreamManager.stopReceiving(this);
+        }
+        if (browser != null) {
+            try { browser.close(); } catch (Throwable ignored) {}
+            browser = null;
         }
         if (streamTextureView != null) {
             try { streamTextureView.close(); } catch (Throwable ignored) {}
