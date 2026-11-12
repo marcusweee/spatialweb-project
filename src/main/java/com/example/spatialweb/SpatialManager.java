@@ -587,11 +587,48 @@ public class SpatialManager {
     }
 
     public static void onBrowserAddressChange(Object cefBrowser, String url) {
-        if (cefBrowser == null || url == null || url.isBlank()) return;
+        if (cefBrowser == null || url == null || url.isBlank() || "about:blank".equalsIgnoreCase(url)) return;
         for (SpatialScreen screen : SCREENS) {
             if (screen.browser == cefBrowser) {
+                // If this URL matches what the remote server just ordered us to load, consume and do NOT echo back!
+                if (SpatialScreen.isSamePageOrVideo(screen.lastRemoteNavigatedUrl, url)) {
+                    screen.currentUrl = url;
+                    screen.lastRemoteNavigatedUrl = null;
+                    screen.lastSyncedUrl = url;
+                    screen.forceSpatialAudioSync();
+                    return;
+                }
+
+                // If already on this page or video, or already synced, do nothing
+                if (SpatialScreen.isSamePageOrVideo(screen.lastSyncedUrl, url)) {
+                    screen.currentUrl = url;
+                    screen.forceSpatialAudioSync();
+                    return;
+                }
+
                 screen.currentUrl = url;
                 screen.forceSpatialAudioSync();
+
+                if (!com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable() || !screen.canLocalPlayerModify()) {
+                    return;
+                }
+
+                // If the player is actively typing in a text field on this screen:
+                // Check if this is an auto-suggest search query on the same host (e.g. google.com/search?q=...)
+                boolean isTyping = (keyboardFocusedScreen == screen);
+                boolean sameHost = SpatialScreen.isSameHost(screen.lastSyncedUrl, url);
+                boolean isVideo = url.contains("/watch");
+                if (isTyping && sameHost && !isVideo) {
+                    // Debounce so we do not trigger hard reloads across clients on every single keystroke
+                    screen.pendingDebouncedUrl = url;
+                    screen.pendingDebounceDeadlineMs = System.currentTimeMillis() + 800L;
+                    return;
+                }
+
+                // Genuine navigation: domain changed, video opened, link clicked, or not typing!
+                screen.lastSyncedUrl = url;
+                screen.pendingDebouncedUrl = null;
+                com.example.spatialweb.network.SpatialClientNetworking.sendNavigateUrl(screen.id, url);
                 return;
             }
         }
@@ -681,6 +718,7 @@ public class SpatialManager {
         SpatialScreen prev = keyboardFocusedScreen;
         keyboardFocusedScreen = null;
         if (prev != null) {
+            prev.flushPendingDebouncedUrl();
             prev.lastWebClickAtMs = 0L;
             if (prev.browser != null) {
                 if (blurDom) {
@@ -771,7 +809,7 @@ public class SpatialManager {
                 existing.followingPlayerUuid = data.followingPlayerUuid();
                 existing.followOffset = new Vec3(data.followOffsetX(), data.followOffsetY(), data.followOffsetZ());
                 existing.isMinimized = data.isMinimized();
-                if (data.url() != null && !data.url().isBlank() && !SpatialScreen.isSameUrl(existing.currentUrl, data.url())) {
+                if (data.url() != null && !data.url().isBlank() && !SpatialScreen.isSamePageOrVideo(existing.currentUrl, data.url())) {
                     existing.loadUrl(data.url(), false);
                 }
             } else {
@@ -877,6 +915,13 @@ public class SpatialManager {
     public static void navigateUrlFromServer(java.util.UUID id, String url) {
         for (SpatialScreen s : SCREENS) {
             if (s.id.equals(id)) {
+                if (SpatialScreen.isSamePageOrVideo(s.currentUrl, url)) {
+                    s.currentUrl = url;
+                    s.lastSyncedUrl = url;
+                    return;
+                }
+                s.lastRemoteNavigatedUrl = url;
+                s.lastSyncedUrl = url;
                 s.loadUrl(url, false);
                 return;
             }

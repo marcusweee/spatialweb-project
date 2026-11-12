@@ -227,8 +227,23 @@ public class SpatialScreen {
         return this.currentUrl != null ? this.currentUrl : "https://www.google.com";
     }
 
-    private String lastSyncedUrl = "https://www.google.com";
-    private long lastUrlCheckMs = 0L;
+    public volatile String lastRemoteNavigatedUrl = null;
+    public volatile String lastSyncedUrl = "https://www.google.com";
+    public volatile String pendingDebouncedUrl = null;
+    public volatile long pendingDebounceDeadlineMs = 0L;
+
+    public void flushPendingDebouncedUrl() {
+        if (this.pendingDebouncedUrl != null) {
+            String debounced = this.pendingDebouncedUrl;
+            this.pendingDebouncedUrl = null;
+            if (!SpatialScreen.isSamePageOrVideo(this.lastSyncedUrl, debounced)) {
+                this.lastSyncedUrl = debounced;
+                if (com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable() && canLocalPlayerModify()) {
+                    com.example.spatialweb.network.SpatialClientNetworking.sendNavigateUrl(this.id, debounced);
+                }
+            }
+        }
+    }
 
     public void loadUrl(String rawInput) {
         loadUrl(rawInput, true);
@@ -237,7 +252,7 @@ public class SpatialScreen {
     public void loadUrl(String rawInput, boolean syncToServer) {
         String normalized = normalizeUrl(rawInput);
         if (normalized.isEmpty()) return;
-        if (isSameUrl(this.currentUrl, normalized)) {
+        if (isSamePageOrVideo(this.currentUrl, normalized)) {
             this.currentUrl = normalized;
             this.lastSyncedUrl = normalized;
             return;
@@ -266,6 +281,75 @@ public class SpatialScreen {
         while (s1.endsWith("/")) s1 = s1.substring(0, s1.length() - 1);
         while (s2.endsWith("/")) s2 = s2.substring(0, s2.length() - 1);
         return s1.equalsIgnoreCase(s2);
+    }
+
+    public static boolean isSamePageOrVideo(String u1, String u2) {
+        if (isSameUrl(u1, u2)) return true;
+        if (u1 == null || u2 == null) return false;
+        String v1 = extractYoutubeVideoId(u1);
+        String v2 = extractYoutubeVideoId(u2);
+        if (v1 != null && v2 != null && !v1.isBlank() && v1.equals(v2)) {
+            return true;
+        }
+        return false;
+    }
+
+    public static String extractYoutubeVideoId(String url) {
+        if (url == null) return null;
+        String lower = url.toLowerCase(java.util.Locale.ROOT);
+        if (!lower.contains("youtube.com") && !lower.contains("youtu.be")) return null;
+        try {
+            if (lower.contains("youtu.be/")) {
+                int idx = url.indexOf("youtu.be/");
+                String sub = url.substring(idx + 9);
+                int end = sub.length();
+                for (int i = 0; i < sub.length(); i++) {
+                    char c = sub.charAt(i);
+                    if (c == '?' || c == '&' || c == '#' || c == '/') {
+                        end = i;
+                        break;
+                    }
+                }
+                String id = sub.substring(0, end).trim();
+                return id.isEmpty() ? null : id;
+            }
+            int vIdx = url.indexOf("v=");
+            if (vIdx >= 0) {
+                String sub = url.substring(vIdx + 2);
+                int end = sub.length();
+                for (int i = 0; i < sub.length(); i++) {
+                    char c = sub.charAt(i);
+                    if (c == '&' || c == '#' || c == '/') {
+                        end = i;
+                        break;
+                    }
+                }
+                String id = sub.substring(0, end).trim();
+                return id.isEmpty() ? null : id;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    public static boolean isSameHost(String u1, String u2) {
+        if (u1 == null || u2 == null) return false;
+        String h1 = extractHost(u1);
+        String h2 = extractHost(u2);
+        return h1 != null && !h1.isEmpty() && h1.equalsIgnoreCase(h2);
+    }
+
+    public static String extractHost(String url) {
+        if (url == null) return "";
+        try {
+            int protoEnd = url.indexOf("://");
+            String rest = protoEnd >= 0 ? url.substring(protoEnd + 3) : url;
+            int slash = rest.indexOf("/");
+            String hostAndPort = slash >= 0 ? rest.substring(0, slash) : rest;
+            int colon = hostAndPort.indexOf(":");
+            return colon >= 0 ? hostAndPort.substring(0, colon).toLowerCase(java.util.Locale.ROOT) : hostAndPort.toLowerCase(java.util.Locale.ROOT);
+        } catch (Throwable ignored) {
+            return "";
+        }
     }
 
     public static String normalizeUrl(String rawInput) {
@@ -623,6 +707,10 @@ public class SpatialScreen {
         float lifeTarget = isClosing ? 0.0f : 1.0f;
         float lifeSpeed = isClosing ? 4.8f : 3.6f;
         screenLifeProgress = approach(screenLifeProgress, lifeTarget, dt * lifeSpeed);
+
+        if (pendingDebouncedUrl != null && System.currentTimeMillis() >= pendingDebounceDeadlineMs) {
+            flushPendingDebouncedUrl();
+        }
 
         if (currentRotAxis != RotAxis.NONE
             && System.currentTimeMillis() - lastRotationActivityMs >= ROTATION_IDLE_TIMEOUT_MS) {

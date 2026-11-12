@@ -42,6 +42,11 @@ public class KeyboardHandlerMixin {
                 ci.cancel();
                 return;
             }
+            if (key == InputConstants.KEY_RETURN || key == InputConstants.KEY_NUMPADENTER) {
+                if (action == InputConstants.PRESS) {
+                    focused.flushPendingDebouncedUrl();
+                }
+            }
 
             if (action != InputConstants.RELEASE) {
                 SpatialBrowserKeyBridge.handleKeyPress(focused.browser, event);
