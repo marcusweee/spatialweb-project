@@ -445,10 +445,6 @@ public class SpatialManager {
                 if (shiftHeld) {
                     unfocusKeyboard(true);
                     rightClickHoldStart = 0;
-                    if (!screen.canLocalPlayerModify()) {
-                        notifyLocked(client, screen);
-                        return true;
-                    }
                     client.gui.setScreen(new SpatialScreenSettingsScreen(screen));
                     return true;
                 }

@@ -51,6 +51,8 @@ public final class SpatialSessionManager {
         public float borderThickness;
         public int highlightColor;
         public int chromeColor;
+        public float screenVolume;
+        public float audioMaxDistance;
     }
 
     public static class WorldSessionData {
@@ -242,6 +244,8 @@ public final class SpatialSessionManager {
                 screen.borderThickness = d.borderThickness > 0 ? d.borderThickness : 0.015f;
                 screen.highlightColor = d.highlightColor != 0 ? d.highlightColor : 0xFFFFFF;
                 screen.chromeColor = d.chromeColor != 0 ? d.chromeColor : 0xFFFFFF;
+                if (d.screenVolume > 0.0f) screen.screenVolume = d.screenVolume;
+                if (d.audioMaxDistance > 0.0f) screen.audioMaxDistance = d.audioMaxDistance;
 
                 SpatialManager.SCREENS.add(screen);
                 restoredCount++;
@@ -315,6 +319,8 @@ public final class SpatialSessionManager {
             d.borderThickness = s.borderThickness;
             d.highlightColor = s.highlightColor;
             d.chromeColor = s.chromeColor;
+            d.screenVolume = s.screenVolume;
+            d.audioMaxDistance = s.audioMaxDistance;
 
             session.screens.add(d);
         }

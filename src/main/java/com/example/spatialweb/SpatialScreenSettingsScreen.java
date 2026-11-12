@@ -100,8 +100,127 @@ public class SpatialScreenSettingsScreen extends Screen {
         syncWheelFromTarget(this.activeColorTarget);
     }
 
+    public boolean isAudioOnly() {
+        return this.targetScreen != null && (this.targetScreen.isLocked || !this.targetScreen.canLocalPlayerModify());
+    }
+
     @Override
     protected void init() {
+        if (isAudioOnly()) {
+            initAudioOnly();
+        } else {
+            initFullSettings();
+        }
+    }
+
+    private void initAudioOnly() {
+        this.panelW = 270;
+        this.panelH = 142;
+        this.panelX = Math.max(4, (this.width - this.panelW) / 2);
+        this.panelY = Math.max(4, (this.height - this.panelH) / 2);
+
+        int innerX = this.panelX + 8;
+        int innerY = this.panelY + 20;
+        int innerW = this.panelW - 16;
+        int innerH = this.panelH - 28;
+
+        int sliderX = innerX + 8;
+        int sliderW = innerW - 16;
+        int volY = innerY + 36;
+        int distY = innerY + 58;
+
+        // 1. Volume slider (0% to 100%)
+        this.addRenderableWidget(new AbstractSliderButton(
+            sliderX,
+            volY,
+            sliderW,
+            16,
+            Component.empty(),
+            Math.clamp(this.targetScreen.screenVolume, 0.0f, 1.0f)
+        ) {
+            {
+                updateMessage();
+            }
+
+            @Override
+            protected void updateMessage() {
+                int pct = (int) Math.round(this.value * 100.0);
+                setMessage(Component.literal("Volume: " + pct + "%"));
+            }
+
+            @Override
+            protected void applyValue() {
+                targetScreen.screenVolume = (float) this.value;
+                targetScreen.forceSpatialAudioSync();
+            }
+        });
+
+        // 2. Fade Distance slider (4m to 48m)
+        double initialDistNorm = Math.clamp((this.targetScreen.audioMaxDistance - 4.0f) / 44.0f, 0.0f, 1.0f);
+        this.addRenderableWidget(new AbstractSliderButton(
+            sliderX,
+            distY,
+            sliderW,
+            16,
+            Component.empty(),
+            initialDistNorm
+        ) {
+            {
+                updateMessage();
+            }
+
+            @Override
+            protected void updateMessage() {
+                int blocks = (int) Math.round(4.0 + this.value * 44.0);
+                setMessage(Component.literal("Fade Dist: " + blocks + "m"));
+            }
+
+            @Override
+            protected void applyValue() {
+                targetScreen.audioMaxDistance = (float) (4.0 + this.value * 44.0);
+                targetScreen.forceSpatialAudioSync();
+            }
+        });
+
+        // 3. Action Buttons
+        int btnY = innerY + 82;
+        boolean canLock = this.targetScreen.canLocalPlayerLock();
+        if (canLock) {
+            int halfW = (sliderW - 4) / 2;
+            this.addRenderableWidget(
+                Button.builder(Component.literal("🔓 Unlock"), btn -> {
+                    targetScreen.setLocked(false);
+                    if (com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable()) {
+                        com.example.spatialweb.network.SpatialClientNetworking.sendToggleLock(targetScreen.getId(), false);
+                    } else {
+                        SpatialSessionManager.markDirty();
+                    }
+                    Minecraft mc = Minecraft.getInstance();
+                    if (mc.player != null) {
+                        mc.player.playSound(net.minecraft.sounds.SoundEvents.IRON_TRAPDOOR_OPEN, 1.0f, 1.5f);
+                        mc.player.sendOverlayMessage(net.minecraft.network.chat.Component.literal("§a[SpatialWeb] §fScreen Unlocked"));
+                    }
+                    this.clearWidgets();
+                    this.init();
+                }).bounds(sliderX, btnY, halfW, 16).build()
+            );
+
+            this.addRenderableWidget(
+                Button.builder(Component.literal("Done"), btn -> this.onClose())
+                    .bounds(sliderX + halfW + 4, btnY, halfW, 16)
+                    .build()
+            );
+        } else {
+            int doneW = 100;
+            this.addRenderableWidget(
+                Button.builder(Component.literal("Done"), btn -> this.onClose())
+                    .bounds(sliderX + (sliderW - doneW) / 2, btnY, doneW, 16)
+                    .build()
+            );
+        }
+    }
+
+    private void initFullSettings() {
         this.panelW = Math.min(MAX_PANEL_WIDTH, Math.max(320, this.width - 8));
         this.panelH = Math.min(MAX_PANEL_HEIGHT, Math.max(200, this.height - 6));
         this.panelX = Math.max(4, (this.width - this.panelW) / 2);
@@ -473,16 +592,46 @@ public class SpatialScreenSettingsScreen extends Screen {
         this.valueBarX = this.wheelCenterX + WHEEL_RADIUS + 10;
         this.valueBarY = this.wheelCenterY - WHEEL_RADIUS;
 
-        // 8. Bottom Done button (aligned cleanly at bottom right or center)
+        // 8. Bottom Done & Lock buttons (aligned cleanly at bottom right or center)
         int bottomY = this.panelY + this.panelH - 20;
         int bottomBtnW = 96;
-        this.addRenderableWidget(
-            Button.builder(Component.literal("Done"), btn -> applyUrlAndClose())
-                .bounds(rightColX + (rightColW - bottomBtnW) / 2, bottomY, bottomBtnW, 16)
-                .build()
-        );
+        if (this.targetScreen.canLocalPlayerLock()) {
+            int lockBtnW = 54;
+            int rightActionW = bottomBtnW + lockBtnW + 4;
+            int startX = rightColX + (rightColW - rightActionW) / 2;
+            this.addRenderableWidget(
+                Button.builder(Component.literal("🔒 Lock"), btn -> {
+                    targetScreen.setLocked(true);
+                    if (com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable()) {
+                        com.example.spatialweb.network.SpatialClientNetworking.sendToggleLock(targetScreen.getId(), true);
+                    } else {
+                        SpatialSessionManager.markDirty();
+                    }
+                    Minecraft mc = Minecraft.getInstance();
+                    if (mc.player != null) {
+                        mc.player.playSound(net.minecraft.sounds.SoundEvents.CHEST_LOCKED, 1.0f, 1.2f);
+                        mc.player.sendOverlayMessage(net.minecraft.network.chat.Component.literal("§6[SpatialWeb] §fScreen Locked by " + targetScreen.getOwnerName()));
+                    }
+                    this.clearWidgets();
+                    this.init();
+                }).bounds(startX, bottomY, lockBtnW, 16).build()
+            );
+            this.addRenderableWidget(
+                Button.builder(Component.literal("Done"), btn -> applyUrlAndClose())
+                    .bounds(startX + lockBtnW + 4, bottomY, bottomBtnW, 16)
+                    .build()
+            );
+        } else {
+            this.addRenderableWidget(
+                Button.builder(Component.literal("Done"), btn -> applyUrlAndClose())
+                    .bounds(rightColX + (rightColW - bottomBtnW) / 2, bottomY, bottomBtnW, 16)
+                    .build()
+            );
+        }
 
-        this.setInitialFocus(this.urlBox);
+        if (this.urlBox != null) {
+            this.setInitialFocus(this.urlBox);
+        }
     }
 
     private Component getGridSnapToggleLabel() {
@@ -678,6 +827,9 @@ public class SpatialScreenSettingsScreen extends Screen {
 
     @Override
     public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+        if (isAudioOnly()) {
+            return super.mouseClicked(event, doubleClick);
+        }
         int button = event.button();
         if (button == InputConstants.MOUSE_BUTTON_LEFT || button == 0) {
             double mx = event.x();
@@ -733,6 +885,9 @@ public class SpatialScreenSettingsScreen extends Screen {
 
     @Override
     public boolean mouseDragged(MouseButtonEvent event, double dragX, double dragY) {
+        if (isAudioOnly()) {
+            return super.mouseDragged(event, dragX, dragY);
+        }
         double mx = event.x();
         double my = event.y();
         if (this.draggingWheel) {
@@ -748,6 +903,9 @@ public class SpatialScreenSettingsScreen extends Screen {
 
     @Override
     public boolean mouseReleased(MouseButtonEvent event) {
+        if (isAudioOnly()) {
+            return super.mouseReleased(event);
+        }
         if (this.draggingWheel || this.draggingValueBar) {
             this.draggingWheel = false;
             this.draggingValueBar = false;
@@ -802,6 +960,46 @@ public class SpatialScreenSettingsScreen extends Screen {
 
     @Override
     public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
+        if (isAudioOnly()) {
+            renderAudioOnly(graphics, mouseX, mouseY);
+            super.extractRenderState(graphics, mouseX, mouseY, partialTick);
+            return;
+        }
+        renderFullSettings(graphics, mouseX, mouseY, partialTick);
+        super.extractRenderState(graphics, mouseX, mouseY, partialTick);
+    }
+
+    private void renderAudioOnly(GuiGraphicsExtractor graphics, int mouseX, int mouseY) {
+        int innerX = this.panelX + 8;
+        int innerY = this.panelY + 20;
+        int innerW = this.panelW - 16;
+        int innerH = this.panelH - 28;
+
+        // Soft outer white glow frame around the settings modal
+        graphics.fill(this.panelX - 2, this.panelY - 2, this.panelX + this.panelW + 2, this.panelY + this.panelH + 2, 0x18FFFFFF);
+        graphics.fill(this.panelX - 1, this.panelY - 1, this.panelX + this.panelW + 1, this.panelY + this.panelH + 1, 0x55FFFFFF);
+        // Dark glass modal background
+        graphics.fill(this.panelX, this.panelY, this.panelX + this.panelW, this.panelY + this.panelH, 0xEE10141C);
+        graphics.outline(this.panelX, this.panelY, this.panelW, this.panelH, 0x99FFFFFF);
+
+        // Inner container
+        graphics.fill(innerX, innerY, innerX + innerW, innerY + innerH, 0x331A2638);
+        graphics.outline(innerX, innerY, innerW, innerH, 0x446A88AA);
+
+        // Header title
+        graphics.centeredText(this.font, Component.literal("Spatial Audio Settings"), this.panelX + this.panelW / 2, this.panelY + 6, 0xFFFFFFFF);
+
+        // Lock status label
+        String lockMsg = this.targetScreen.canLocalPlayerLock()
+            ? "§6🔒 Screen is Locked"
+            : "§6🔒 Screen Locked by §e" + this.targetScreen.getOwnerName();
+        graphics.centeredText(this.font, Component.literal(lockMsg), this.panelX + this.panelW / 2, innerY + 6, 0xFFE2E8F0);
+
+        // Subtitle note
+        graphics.centeredText(this.font, Component.literal("§7(Volume & distance are personal to you)"), this.panelX + this.panelW / 2, innerY + 20, 0xFF94A3B8);
+    }
+
+    private void renderFullSettings(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
         if (this.minecraft != null && !this.minecraft.mouseHandler.isLeftPressed()) {
             this.draggingWheel = false;
             this.draggingValueBar = false;
@@ -909,8 +1107,6 @@ public class SpatialScreenSettingsScreen extends Screen {
             previewY + 3,
             previewTextCol
         );
-
-        super.extractRenderState(graphics, mouseX, mouseY, partialTick);
     }
 
     private void drawColorWheel(GuiGraphicsExtractor graphics, int cx, int cy, int radius, float value) {
@@ -988,7 +1184,7 @@ public class SpatialScreenSettingsScreen extends Screen {
     public void onClose() {
         Minecraft.getInstance().gui.setScreen(null);
         SpatialSessionManager.markDirty();
-        if (this.targetScreen != null) {
+        if (this.targetScreen != null && !isAudioOnly() && this.targetScreen.canLocalPlayerModify()) {
             com.example.spatialweb.network.SpatialClientNetworking.sendUpdateTransform(this.targetScreen);
         }
     }
