@@ -592,9 +592,6 @@ public class SpatialManager {
             if (screen.browser == cefBrowser) {
                 screen.currentUrl = url;
                 screen.forceSpatialAudioSync();
-                if (com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable() && screen.canLocalPlayerModify()) {
-                    com.example.spatialweb.network.SpatialClientNetworking.sendNavigateUrl(screen.id, url);
-                }
                 return;
             }
         }
@@ -641,7 +638,6 @@ public class SpatialManager {
 
         if (screen.currentRotAxis != SpatialScreen.RotAxis.NONE) {
             screen.rotateOnActiveAxis((float) (verticalAmount * 7.5));
-            com.example.spatialweb.network.SpatialClientNetworking.sendThrottledUpdateTransform(screen);
             return true;
         }
 
@@ -649,7 +645,7 @@ public class SpatialManager {
             || currentHit.zone() == SpatialScreen.HitZone.MINIMIZE_BAR
             || currentHit.zone() == SpatialScreen.HitZone.FOLLOW_BUTTON) {
             screen.adjustDistanceAlongLook(verticalAmount * 0.35);
-            com.example.spatialweb.network.SpatialClientNetworking.sendThrottledUpdateTransform(screen);
+            com.example.spatialweb.network.SpatialClientNetworking.sendUpdateTransform(screen);
             return true;
         }
 
@@ -718,31 +714,87 @@ public class SpatialManager {
 
     public static void syncAllFromServer(List<com.example.spatialweb.network.SpatialScreenData> serverScreens) {
         Minecraft client = Minecraft.getInstance();
-        if (client == null) return;
+        if (client == null || serverScreens == null) return;
 
-        closeAllInstantly();
-
-        if (serverScreens == null) return;
+        java.util.Set<java.util.UUID> incomingIds = new java.util.HashSet<>();
         for (var data : serverScreens) {
-            String dim = data.dimension() != null ? data.dimension() : (client.level != null ? client.level.dimension().identifier().toString() : "minecraft:overworld");
-            SpatialScreen s = new SpatialScreen(
-                data.id(),
-                data.ownerUuid(),
-                data.ownerName(),
-                data.isLocked(),
-                new Vec3(data.x(), data.y(), data.z()),
-                data.yaw(), data.pitch(), data.roll(),
-                data.width(), data.height(),
-                data.url(),
-                dim
-            );
-            s.isFollowingPlayer = data.isFollowing();
-            s.followingPlayerUuid = data.followingPlayerUuid();
-            s.followOffset = new Vec3(data.followOffsetX(), data.followOffsetY(), data.followOffsetZ());
-            s.isMinimized = data.isMinimized();
-            SCREENS.add(s);
+            incomingIds.add(data.id());
         }
-        System.out.println("[SpatialWeb] Synced " + SCREENS.size() + " screens from server.");
+
+        // 1. Remove local screens that are no longer on the server
+        for (int i = SCREENS.size() - 1; i >= 0; i--) {
+            SpatialScreen s = SCREENS.get(i);
+            if (!incomingIds.contains(s.id)) {
+                if (keyboardFocusedScreen == s) unfocusKeyboard();
+                if (activeManipulatedScreen == s) {
+                    s.endManipulation();
+                    activeManipulatedScreen = null;
+                }
+                try {
+                    s.close();
+                } catch (Throwable ignored) {}
+                SCREENS.remove(i);
+            }
+        }
+
+        // 2. Reconcile existing screens or instantiate new ones
+        for (var data : serverScreens) {
+            SpatialScreen existing = null;
+            for (SpatialScreen s : SCREENS) {
+                if (s.id.equals(data.id())) {
+                    existing = s;
+                    break;
+                }
+            }
+
+            if (existing != null) {
+                existing.ownerUuid = data.ownerUuid();
+                existing.ownerName = data.ownerName();
+                existing.isLocked = data.isLocked();
+                if (existing != activeManipulatedScreen) {
+                    existing.position = new Vec3(data.x(), data.y(), data.z());
+                    existing.yawDeg = data.yaw();
+                    existing.pitchDeg = data.pitch();
+                    existing.rollDeg = data.roll();
+                    existing.updateRotationFromAngles();
+                    boolean sizeChanged = Math.abs(existing.width - data.width()) > 0.05f || Math.abs(existing.height - data.height()) > 0.05f;
+                    if (sizeChanged) {
+                        existing.width = data.width();
+                        existing.height = data.height();
+                        existing.syncBrowserSizeThrottled(false);
+                    }
+                }
+                if (data.dimension() != null) {
+                    existing.dimension = data.dimension();
+                }
+                existing.isFollowingPlayer = data.isFollowing();
+                existing.followingPlayerUuid = data.followingPlayerUuid();
+                existing.followOffset = new Vec3(data.followOffsetX(), data.followOffsetY(), data.followOffsetZ());
+                existing.isMinimized = data.isMinimized();
+                if (data.url() != null && !data.url().isBlank() && !SpatialScreen.isSameUrl(existing.currentUrl, data.url())) {
+                    existing.loadUrl(data.url(), false);
+                }
+            } else {
+                String dim = data.dimension() != null ? data.dimension() : (client.level != null ? client.level.dimension().identifier().toString() : "minecraft:overworld");
+                SpatialScreen s = new SpatialScreen(
+                    data.id(),
+                    data.ownerUuid(),
+                    data.ownerName(),
+                    data.isLocked(),
+                    new Vec3(data.x(), data.y(), data.z()),
+                    data.yaw(), data.pitch(), data.roll(),
+                    data.width(), data.height(),
+                    data.url(),
+                    dim
+                );
+                s.isFollowingPlayer = data.isFollowing();
+                s.followingPlayerUuid = data.followingPlayerUuid();
+                s.followOffset = new Vec3(data.followOffsetX(), data.followOffsetY(), data.followOffsetZ());
+                s.isMinimized = data.isMinimized();
+                SCREENS.add(s);
+            }
+        }
+        System.out.println("[SpatialWeb] Reconciled " + SCREENS.size() + " screens from server.");
     }
 
     public static void addScreenFromServer(com.example.spatialweb.network.SpatialScreenData data) {
@@ -779,10 +831,13 @@ public class SpatialManager {
                 s.yawDeg = data.yaw();
                 s.pitchDeg = data.pitch();
                 s.rollDeg = data.roll();
-                s.width = data.width();
-                s.height = data.height();
                 s.updateRotationFromAngles();
-                s.syncBrowserSizeThrottled(false);
+                boolean sizeChanged = Math.abs(s.width - data.width()) > 0.05f || Math.abs(s.height - data.height()) > 0.05f;
+                if (sizeChanged) {
+                    s.width = data.width();
+                    s.height = data.height();
+                    s.syncBrowserSizeThrottled(false);
+                }
                 return;
             }
         }

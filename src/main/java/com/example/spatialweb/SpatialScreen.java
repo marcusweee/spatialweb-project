@@ -237,6 +237,11 @@ public class SpatialScreen {
     public void loadUrl(String rawInput, boolean syncToServer) {
         String normalized = normalizeUrl(rawInput);
         if (normalized.isEmpty()) return;
+        if (isSameUrl(this.currentUrl, normalized)) {
+            this.currentUrl = normalized;
+            this.lastSyncedUrl = normalized;
+            return;
+        }
         this.currentUrl = normalized;
         this.lastSyncedUrl = normalized;
         if (this.browser != null) {
@@ -252,19 +257,15 @@ public class SpatialScreen {
         }
     }
 
-    public void checkUrlSyncThrottled() {
-        long now = System.currentTimeMillis();
-        if (now - lastUrlCheckMs < 1000L) return;
-        lastUrlCheckMs = now;
-        if (this.browser == null || this.isClosing) return;
-        String live = SpatialBrowserKeyBridge.getUrl(this.browser);
-        if (live != null && !live.isBlank() && !live.equals(this.lastSyncedUrl)) {
-            this.currentUrl = live;
-            this.lastSyncedUrl = live;
-            if (com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable() && canLocalPlayerModify()) {
-                com.example.spatialweb.network.SpatialClientNetworking.sendNavigateUrl(this.id, live);
-            }
-        }
+    public static boolean isSameUrl(String u1, String u2) {
+        if (u1 == null && u2 == null) return true;
+        if (u1 == null || u2 == null) return false;
+        String s1 = normalizeUrl(u1).trim();
+        String s2 = normalizeUrl(u2).trim();
+        if (s1.equalsIgnoreCase(s2)) return true;
+        while (s1.endsWith("/")) s1 = s1.substring(0, s1.length() - 1);
+        while (s2.endsWith("/")) s2 = s2.substring(0, s2.length() - 1);
+        return s1.equalsIgnoreCase(s2);
     }
 
     public static String normalizeUrl(String rawInput) {
@@ -622,7 +623,6 @@ public class SpatialScreen {
         float lifeTarget = isClosing ? 0.0f : 1.0f;
         float lifeSpeed = isClosing ? 4.8f : 3.6f;
         screenLifeProgress = approach(screenLifeProgress, lifeTarget, dt * lifeSpeed);
-        checkUrlSyncThrottled();
 
         if (currentRotAxis != RotAxis.NONE
             && System.currentTimeMillis() - lastRotationActivityMs >= ROTATION_IDLE_TIMEOUT_MS) {
@@ -921,7 +921,7 @@ public class SpatialScreen {
             default -> {}
         }
         updateRotationFromAngles();
-        com.example.spatialweb.network.SpatialClientNetworking.sendThrottledUpdateTransform(this);
+        com.example.spatialweb.network.SpatialClientNetworking.sendUpdateTransform(this);
     }
 
     public void updateRotationFromAngles() {

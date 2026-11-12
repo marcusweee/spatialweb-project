@@ -26,6 +26,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public class SpatialServerManager {
     private static final Map<UUID, ServerSpatialScreen> SCREENS = new ConcurrentHashMap<>();
+    private static final Set<UUID> SYNCED_PLAYERS = ConcurrentHashMap.newKeySet();
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static MinecraftServer activeServer = null;
 
@@ -38,17 +39,22 @@ public class SpatialServerManager {
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
             saveScreens(server);
             SCREENS.clear();
+            SYNCED_PLAYERS.clear();
             activeServer = null;
         });
 
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
             ServerPlayer player = handler.getPlayer();
-            server.execute(() -> syncPlayer(player, server));
+            server.execute(() -> syncPlayer(player, server, false));
+        });
+
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
+            SYNCED_PLAYERS.remove(handler.getPlayer().getUUID());
         });
 
         ClientboundPlayChannelEvents.REGISTER.register((handler, sender, server, channels) -> {
             if (channels.contains(SpatialS2CPayload.TYPE.id())) {
-                server.execute(() -> syncPlayer(handler.getPlayer(), server));
+                server.execute(() -> syncPlayer(handler.getPlayer(), server, false));
             }
         });
 
@@ -73,9 +79,18 @@ public class SpatialServerManager {
     }
 
     public static void syncPlayer(ServerPlayer player, MinecraftServer server) {
+        syncPlayer(player, server, true);
+    }
+
+    public static void syncPlayer(ServerPlayer player, MinecraftServer server, boolean force) {
         if (!ServerPlayNetworking.canSend(player, SpatialS2CPayload.TYPE)) {
             return; // Vanilla client, ignore
         }
+
+        if (!force && !SYNCED_PLAYERS.add(player.getUUID())) {
+            return; // Already synced once this session
+        }
+        SYNCED_PLAYERS.add(player.getUUID());
 
         String dim = player.level().dimension().identifier().toString();
         List<SpatialScreenData> list = new ArrayList<>();

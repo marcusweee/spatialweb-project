@@ -133,6 +133,7 @@ public final class SpatialBrowserKeyBridge {
           // 1. YouTube & Web Video Instant Ad Fast-Forward & Skip
           setInterval(() => {
             try {
+              if (!window.location || !window.location.hostname || !window.location.hostname.includes('youtube.com')) return;
               const ad = document.querySelector('.ad-showing, .ad-interrupting');
               const v = document.querySelector('video');
               if (ad && v) {
@@ -149,7 +150,7 @@ public final class SpatialBrowserKeyBridge {
               const overlayClose = document.querySelector('.ytp-ad-overlay-close-button');
               if (overlayClose) overlayClose.click();
             } catch (e) {}
-          }, 200);
+          }, 1000);
 
           // 2. Play / Pause / Seek / Periodic sync reporter
           let lastReportedTime = -1.0;
@@ -158,8 +159,9 @@ public final class SpatialBrowserKeyBridge {
           function reportMedia(action, v) {
             if (!v) v = document.querySelector('video');
             if (!v || isNaN(v.currentTime)) return;
-            if (document.querySelector('.ad-showing, .ad-interrupting')) return;
+            if (Date.now() < (window.__spatialIgnoreMediaUntilMs || 0)) return;
             if (window.__spatialApplyingRemoteMedia) return;
+            if (document.querySelector('.ad-showing, .ad-interrupting')) return;
             const curTime = Math.round(v.currentTime * 100) / 100;
             const isPaused = v.paused ? 1 : 0;
             const sig = action + ':' + isPaused + ':' + curTime;
@@ -1043,33 +1045,53 @@ public final class SpatialBrowserKeyBridge {
             """
             (() => {
               window.__spatialApplyingRemoteMedia = true;
+              window.__spatialIgnoreMediaUntilMs = Date.now() + 1500;
               try {
+                const ad = document.querySelector('.ad-showing, .ad-interrupting');
                 const v = document.querySelector('video');
-                if (v) {
-                  const ad = document.querySelector('.ad-showing, .ad-interrupting');
-                  if (ad) {
-                    v.muted = true;
-                    v.playbackRate = 16.0;
-                    if (Number.isFinite(v.duration)) v.currentTime = v.duration;
-                    const btn = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
-                    if (btn) btn.click();
+                if (ad && v) {
+                  v.muted = true;
+                  v.playbackRate = 16.0;
+                  if (Number.isFinite(v.duration) && v.duration > 0) v.currentTime = v.duration;
+                  const btn = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button-slot button, button.ytp-ad-skip-button');
+                  if (btn) btn.click();
+                  return;
+                }
+
+                const targetTime = %.3f;
+                const isTick = %b;
+                const shouldPause = %b;
+
+                const yt = document.getElementById('movie_player');
+                if (yt && typeof yt.pauseVideo === 'function') {
+                  if (shouldPause) {
+                    yt.pauseVideo();
+                  } else {
+                    yt.playVideo();
                   }
-                  const diff = Math.abs(v.currentTime - %.3f);
-                  const threshold = %b ? 1.2 : 0.45;
-                  if (diff > threshold) {
-                    v.currentTime = %.3f;
+                  const cur = yt.getCurrentTime ? yt.getCurrentTime() : (v ? v.currentTime : 0);
+                  const diff = Math.abs(cur - targetTime);
+                  const threshold = isTick ? 1.5 : 0.45;
+                  if (diff > threshold && typeof yt.seekTo === 'function') {
+                    yt.seekTo(targetTime, true);
                   }
-                  if (%b) {
+                } else if (v) {
+                  if (shouldPause) {
                     if (!v.paused) v.pause();
                   } else {
                     if (v.paused) v.play().catch(() => {});
                   }
+                  const diff = Math.abs(v.currentTime - targetTime);
+                  const threshold = isTick ? 1.5 : 0.45;
+                  if (diff > threshold) {
+                    v.currentTime = targetTime;
+                  }
                 }
               } catch (e) {}
-              setTimeout(() => { window.__spatialApplyingRemoteMedia = false; }, 350);
+              setTimeout(() => { window.__spatialApplyingRemoteMedia = false; }, 600);
             })();
             """,
-            time, isTick, time, paused
+            time, isTick, paused
         );
         executeMainFrameJavaScript(browser, js, "spatialweb://media-sync");
     }
