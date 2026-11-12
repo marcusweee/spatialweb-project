@@ -167,23 +167,30 @@ public final class SpatialBrowserKeyBridge {
 
           document.addEventListener('play', (e) => {
             if (e.target && e.target.tagName === 'VIDEO') {
+              window.__spatialLocalMediaPaused = false;
+              window.__spatialIgnoreMediaUntilMs = Date.now() + 2000;
               setTimeout(() => reportMedia('play', e.target), 60);
             }
           }, true);
 
           document.addEventListener('pause', (e) => {
             if (e.target && e.target.tagName === 'VIDEO') {
+              window.__spatialLocalMediaPaused = true;
+              window.__spatialIgnoreMediaUntilMs = Date.now() + 2000;
               setTimeout(() => reportMedia('pause', e.target), 60);
             }
           }, true);
 
           document.addEventListener('seeked', (e) => {
             if (e.target && e.target.tagName === 'VIDEO') {
+              window.__spatialIgnoreMediaUntilMs = Date.now() + 2000;
               setTimeout(() => reportMedia('seek', e.target), 60);
             }
           }, true);
 
           setInterval(() => {
+            if (Date.now() < (window.__spatialIgnoreMediaUntilMs || 0)) return;
+            if (window.__spatialLocalMediaPaused) return;
             const v = document.querySelector('video');
             if (v && !v.paused && !document.querySelector('.ad-showing, .ad-interrupting') && !window.__spatialApplyingRemoteMedia) {
               const curTime = Math.round(v.currentTime * 10) / 10;
@@ -1051,29 +1058,51 @@ public final class SpatialBrowserKeyBridge {
                 const targetTime = %.3f;
                 const isTick = %b;
                 const shouldPause = %b;
-
                 const yt = document.getElementById('movie_player');
-                if (yt && typeof yt.pauseVideo === 'function') {
-                  if (shouldPause) {
-                    yt.pauseVideo();
-                  } else {
-                    yt.playVideo();
+
+                // 1. Periodic background drift check (tick):
+                if (isTick) {
+                  // A periodic tick MUST NEVER unpause or force-play a paused video!
+                  const isLocalPaused = window.__spatialLocalMediaPaused || (yt && typeof yt.getPlayerState === 'function' ? (yt.getPlayerState() === 2) : (v ? v.paused : false));
+                  if (isLocalPaused) {
+                    return; // Ignore tick completely while paused!
                   }
-                  const cur = yt.getCurrentTime ? yt.getCurrentTime() : (v ? v.currentTime : 0);
+                  // When actively playing on both sides, smoothly correct drift if drifted > 2.0s
+                  const cur = yt && typeof yt.getCurrentTime === 'function' ? yt.getCurrentTime() : (v ? v.currentTime : 0);
                   const diff = Math.abs(cur - targetTime);
-                  const threshold = isTick ? 1.5 : 0.45;
-                  if (diff > threshold && typeof yt.seekTo === 'function') {
+                  if (diff > 2.0) {
+                    if (yt && typeof yt.seekTo === 'function') {
+                      yt.seekTo(targetTime, true);
+                    } else if (v) {
+                      v.currentTime = targetTime;
+                    }
+                  }
+                  return;
+                }
+
+                // 2. Explicit play / pause / seek command from another player:
+                if (shouldPause) {
+                  window.__spatialLocalMediaPaused = true;
+                  if (yt && typeof yt.pauseVideo === 'function') {
+                    yt.pauseVideo();
+                  } else if (v && !v.paused) {
+                    v.pause();
+                  }
+                } else {
+                  window.__spatialLocalMediaPaused = false;
+                  if (yt && typeof yt.playVideo === 'function') {
+                    yt.playVideo();
+                  } else if (v && v.paused) {
+                    v.play().catch(() => {});
+                  }
+                }
+
+                const cur = yt && typeof yt.getCurrentTime === 'function' ? yt.getCurrentTime() : (v ? v.currentTime : 0);
+                const diff = Math.abs(cur - targetTime);
+                if (diff > 0.6) {
+                  if (yt && typeof yt.seekTo === 'function') {
                     yt.seekTo(targetTime, true);
-                  }
-                } else if (v) {
-                  if (shouldPause) {
-                    if (!v.paused) v.pause();
-                  } else {
-                    if (v.paused) v.play().catch(() => {});
-                  }
-                  const diff = Math.abs(v.currentTime - targetTime);
-                  const threshold = isTick ? 1.5 : 0.45;
-                  if (diff > threshold) {
+                  } else if (v) {
                     v.currentTime = targetTime;
                   }
                 }

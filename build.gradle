@@ -49,7 +49,8 @@ java {
 def prismModsDirs = [
     file("C:/Users/marcu/AppData/Roaming/PrismLauncher/instances/Test Raw/minecraft/mods"),
     file("C:/Users/marcu/AppData/Roaming/PrismLauncher/instances/Test Raw2/minecraft/mods"),
-    file("C:/Users/marcu/AppData/Roaming/PrismLauncher/instances/26.3 -D/minecraft/mods")
+    file("C:/Users/marcu/AppData/Roaming/PrismLauncher/instances/26.3 -D/minecraft/mods"),
+    file("C:/Users/marcu/Downloads/Server/26.3 SE CYACTUSSMP/mods")
 ]
 
 tasks.register("deployToMods") {

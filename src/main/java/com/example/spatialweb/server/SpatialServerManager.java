@@ -112,6 +112,22 @@ public class SpatialServerManager {
 
         ServerPlayNetworking.send(player, payload);
         System.out.println("[SpatialWeb Server] Synced " + list.size() + " screens to " + player.getName().getString() + " (dim=" + dim + ")");
+
+        // Also sync active media state for any screens in this dimension
+        for (ServerSpatialScreen screen : SCREENS.values()) {
+            if (screen.dimension.equals(dim) && (screen.lastMediaTime > 0.0 || screen.isMediaPaused)) {
+                String mediaData = (screen.isMediaPaused ? "pause:1:" : "tick:0:") + String.format(java.util.Locale.ROOT, "%.2f", screen.lastMediaTime);
+                SpatialS2CPayload mediaPayload = new SpatialS2CPayload(
+                    SpatialS2CPayload.Action.SYNC_MEDIA,
+                    false,
+                    mediaData,
+                    screen.id,
+                    null,
+                    null
+                );
+                ServerPlayNetworking.send(player, mediaPayload);
+            }
+        }
     }
 
     private static void handleC2S(SpatialC2SPayload payload, ServerPlayer player, MinecraftServer server) {
@@ -319,6 +335,40 @@ public class SpatialServerManager {
                 if (screen.isLocked && !isOwnerOrOp(player, screen.ownerUuid)) {
                     return;
                 }
+                String data = payload.strData();
+                if (data == null || data.isBlank()) return;
+                String[] parts = data.split(":");
+                if (parts.length < 3) return;
+                String action = parts[0];
+                boolean paused = "1".equals(parts[1]);
+                double time = 0.0;
+                try {
+                    time = Double.parseDouble(parts[2]);
+                } catch (NumberFormatException ignored) {}
+
+                long now = System.currentTimeMillis();
+
+                if ("pause".equals(action)) {
+                    screen.isMediaPaused = true;
+                    screen.lastMediaTime = time;
+                    screen.lastMediaActionMs = now;
+                } else if ("play".equals(action)) {
+                    screen.isMediaPaused = false;
+                    screen.lastMediaTime = time;
+                    screen.lastMediaActionMs = now;
+                } else if ("seek".equals(action)) {
+                    screen.isMediaPaused = paused;
+                    screen.lastMediaTime = time;
+                    screen.lastMediaActionMs = now;
+                } else if ("tick".equals(action)) {
+                    // Stale packet filter: if the screen is currently paused on server,
+                    // or was paused within the last 3000ms, DO NOT BROADCAST AN UNPAUSE TICK!
+                    if (screen.isMediaPaused || (now - screen.lastMediaActionMs < 3000L && screen.isMediaPaused)) {
+                        return; // Discard stale tick from a client that hasn't paused yet!
+                    }
+                    screen.lastMediaTime = time;
+                }
+
                 SpatialS2CPayload s2c = new SpatialS2CPayload(
                     SpatialS2CPayload.Action.SYNC_MEDIA,
                     false,

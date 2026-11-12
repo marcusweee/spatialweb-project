@@ -19,6 +19,9 @@ public class ServerSpatialScreen {
     public UUID followingPlayerUuid;
     public double followOffsetX, followOffsetY, followOffsetZ;
     public boolean isMinimized;
+    public boolean isMediaPaused = false;
+    public double lastMediaTime = 0.0;
+    public long lastMediaActionMs = 0L;
 
     public ServerSpatialScreen(
         UUID id,
@@ -87,6 +90,8 @@ public class ServerSpatialScreen {
         json.addProperty("followOffsetY", followOffsetY);
         json.addProperty("followOffsetZ", followOffsetZ);
         json.addProperty("isMinimized", isMinimized);
+        json.addProperty("isMediaPaused", isMediaPaused);
+        json.addProperty("lastMediaTime", lastMediaTime);
         return json;
     }
 
@@ -122,6 +127,8 @@ public class ServerSpatialScreen {
             if (json.has("followOffsetY")) screen.followOffsetY = json.get("followOffsetY").getAsDouble();
             if (json.has("followOffsetZ")) screen.followOffsetZ = json.get("followOffsetZ").getAsDouble();
             if (json.has("isMinimized")) screen.isMinimized = json.get("isMinimized").getAsBoolean();
+            if (json.has("isMediaPaused")) screen.isMediaPaused = json.get("isMediaPaused").getAsBoolean();
+            if (json.has("lastMediaTime")) screen.lastMediaTime = json.get("lastMediaTime").getAsDouble();
 
             return screen;
         } catch (Throwable t) {
