@@ -12,8 +12,11 @@ import net.minecraft.client.Minecraft;
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferInt;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -23,26 +26,32 @@ import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
 import java.net.URI;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Experimental Peer-to-Peer Screen Streaming (Alpha).
+ * Peer-to-Peer Screen Streaming (Alpha).
  * Captures browser frames from the Owner's CEF instance and broadcasts them
- * as a lightweight live JPEG stream to other connected players on LAN/Localhost.
+ * as a high-framerate (30+ FPS) persistent stream over LAN/Localhost.
  */
 public final class SpatialStreamManager {
 
     private static final Map<UUID, StreamBroadcaster> BROADCASTERS = new ConcurrentHashMap<>();
     private static final Map<UUID, StreamReceiver> RECEIVERS = new ConcurrentHashMap<>();
-    private static final ExecutorService ENCODE_POOL = Executors.newFixedThreadPool(2, r -> {
+    private static final ExecutorService ENCODE_POOL = Executors.newFixedThreadPool(4, r -> {
         Thread t = new Thread(r, "SpatialStream-Encoder");
         t.setDaemon(true);
         return t;
@@ -75,7 +84,7 @@ public final class SpatialStreamManager {
             screen.originalWebUrl = screen.getCurrentUrl();
 
             String streamUrl = "spatialstream://" + broadcaster.getHostIp() + ":" + broadcaster.getPort() + "/stream";
-            System.out.println("[SpatialStream] Started stream broadcast at " + streamUrl);
+            System.out.println("[SpatialStream] Started 30+ FPS stream broadcast at " + streamUrl);
 
             // Force browser to repaint immediately so initial frame is available
             if (screen.browser != null) {
@@ -84,6 +93,12 @@ public final class SpatialStreamManager {
                     getCefM.setAccessible(true);
                     Object cef = getCefM.invoke(screen.browser);
                     if (cef != null) {
+                        try {
+                            java.lang.reflect.Method setFpsM = cef.getClass().getMethod("setWindowlessFrameRate", int.class);
+                            setFpsM.setAccessible(true);
+                            setFpsM.invoke(cef, 60);
+                        } catch (Throwable ignored) {}
+
                         java.lang.reflect.Method m = cef.getClass().getMethod("createScreenshot", boolean.class);
                         m.setAccessible(true);
                         @SuppressWarnings("unchecked")
@@ -216,7 +231,30 @@ public final class SpatialStreamManager {
         private int port;
         private volatile byte[] latestPngBytes;
         private long lastCaptureMs = 0L;
-        private final List<OutputStream> activeClients = Collections.synchronizedList(new ArrayList<>());
+        private volatile boolean running = true;
+
+        private final AtomicLong seqCounter = new AtomicLong(0);
+        private volatile long latestDeliveredSeq = 0L;
+        private final Object seqLock = new Object();
+
+        private static class StreamClient {
+            final OutputStream os;
+            final ArrayBlockingQueue<byte[]> queue = new ArrayBlockingQueue<>(4);
+            volatile boolean open = true;
+
+            StreamClient(OutputStream os) {
+                this.os = os;
+            }
+
+            void pushFrame(byte[] frame) {
+                if (!open) return;
+                while (!queue.offer(frame)) {
+                    queue.poll(); // drop oldest frame to prevent backlog
+                }
+            }
+        }
+
+        private final CopyOnWriteArrayList<StreamClient> activeClients = new CopyOnWriteArrayList<>();
 
         public StreamBroadcaster(SpatialScreen screen) {
             this.screen = screen;
@@ -233,6 +271,7 @@ public final class SpatialStreamManager {
                     byte[] png = baos.toByteArray();
                     if (this.latestPngBytes == null) {
                         this.latestPngBytes = png;
+                        broadcastFrame(png);
                     }
                 } catch (Throwable ignored) {}
             });
@@ -244,13 +283,41 @@ public final class SpatialStreamManager {
 
             server.createContext("/stream", exchange -> {
                 exchange.getResponseHeaders().set("Content-Type", "multipart/x-mixed-replace; boundary=--frame");
-                exchange.getResponseHeaders().set("Cache-Control", "no-cache, private");
+                exchange.getResponseHeaders().set("Cache-Control", "no-cache, private, no-transform");
                 exchange.getResponseHeaders().set("Pragma", "no-cache");
                 exchange.sendResponseHeaders(200, 0);
 
-                OutputStream os = exchange.getResponseBody();
-                activeClients.add(os);
-                // Keep connection open in loop until client closes or stopped
+                OutputStream rawOs = exchange.getResponseBody();
+                BufferedOutputStream os = new BufferedOutputStream(rawOs, 65536);
+                StreamClient client = new StreamClient(os);
+                activeClients.add(client);
+
+                byte[] init = latestPngBytes;
+                if (init != null) {
+                    client.pushFrame(init);
+                }
+
+                try {
+                    while (running && client.open) {
+                        byte[] frame = client.queue.poll(500, TimeUnit.MILLISECONDS);
+                        if (frame != null) {
+                            os.write(("--frame\r\nContent-Type: image/png\r\nContent-Length: " + frame.length + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                            os.write(frame);
+                            os.write("\r\n".getBytes(StandardCharsets.US_ASCII));
+                            os.flush();
+                        } else {
+                            // Keepalive heartbeat
+                            os.write("\r\n".getBytes(StandardCharsets.US_ASCII));
+                            os.flush();
+                        }
+                    }
+                } catch (Throwable disconnect) {
+                    // Client disconnected
+                } finally {
+                    client.open = false;
+                    activeClients.remove(client);
+                    try { os.close(); } catch (Throwable ignored) {}
+                }
             });
 
             server.createContext("/frame", exchange -> {
@@ -283,11 +350,15 @@ public final class SpatialStreamManager {
         }
 
         public void stop() {
+            running = false;
             if (server != null) {
                 try {
                     server.stop(0);
                 } catch (Throwable ignored) {}
                 server = null;
+            }
+            for (StreamClient client : activeClients) {
+                client.open = false;
             }
             activeClients.clear();
         }
@@ -300,12 +371,19 @@ public final class SpatialStreamManager {
             return port;
         }
 
+        private void broadcastFrame(byte[] png) {
+            for (StreamClient client : activeClients) {
+                client.pushFrame(png);
+            }
+        }
+
         public void onFrame(ByteBuffer buffer, int width, int height) {
             long now = System.currentTimeMillis();
-            if (now - lastCaptureMs < 100) { // ~10 FPS target for smooth streaming without lag
+            if (now - lastCaptureMs < 30) { // Target ~33 FPS
                 return;
             }
             lastCaptureMs = now;
+            long seq = seqCounter.incrementAndGet();
 
             int capacity = width * height * 4;
             ByteBuffer slice = buffer.duplicate();
@@ -317,7 +395,7 @@ public final class SpatialStreamManager {
 
             ENCODE_POOL.submit(() -> {
                 try {
-                    int scale = width > 1600 ? 2 : 1;
+                    int scale = width > 1280 ? 2 : 1;
                     int outW = width / scale;
                     int outH = height / scale;
 
@@ -340,21 +418,12 @@ public final class SpatialStreamManager {
                     ByteArrayOutputStream baos = new ByteArrayOutputStream();
                     ImageIO.write(img, "png", baos);
                     byte[] png = baos.toByteArray();
-                    this.latestPngBytes = png;
 
-                    // Push to active MJPEG streams
-                    synchronized (activeClients) {
-                        for (int i = activeClients.size() - 1; i >= 0; i--) {
-                            OutputStream os = activeClients.get(i);
-                            try {
-                                os.write(("--frame\r\nContent-Type: image/png\r\nContent-Length: " + png.length + "\r\n\r\n").getBytes());
-                                os.write(png);
-                                os.write("\r\n".getBytes());
-                                os.flush();
-                            } catch (Throwable disconnect) {
-                                activeClients.remove(i);
-                                try { os.close(); } catch (Throwable ignored) {}
-                            }
+                    synchronized (seqLock) {
+                        if (seq >= latestDeliveredSeq) {
+                            latestDeliveredSeq = seq;
+                            this.latestPngBytes = png;
+                            broadcastFrame(png);
                         }
                     }
                 } catch (Throwable t) {
@@ -370,6 +439,7 @@ public final class SpatialStreamManager {
         private final String streamUrl;
         private volatile boolean running = true;
         private Thread thread;
+        private final AtomicReference<NativeImage> pendingFrame = new AtomicReference<>(null);
 
         public StreamReceiver(SpatialScreen screen, String streamUrl) {
             this.screen = screen;
@@ -389,77 +459,131 @@ public final class SpatialStreamManager {
                 thread.interrupt();
                 thread = null;
             }
+            NativeImage leftover = pendingFrame.getAndSet(null);
+            if (leftover != null) {
+                leftover.close();
+            }
         }
 
         private void receiveLoop() {
             String httpUrl = streamUrl.replace("spatialstream://", "http://");
-            String frameUrl = httpUrl.endsWith("/stream") ? httpUrl.replace("/stream", "/frame") : (httpUrl + "/frame");
-            String localhostFrameUrl = null;
+            String streamPathUrl = httpUrl.endsWith("/frame") ? httpUrl.replace("/frame", "/stream") : (httpUrl.endsWith("/stream") ? httpUrl : (httpUrl + "/stream"));
+            String localhostStreamUrl = null;
             boolean isLocal = false;
             try {
-                URI u = URI.create(frameUrl);
-                localhostFrameUrl = "http://127.0.0.1:" + u.getPort() + u.getPath();
+                URI u = URI.create(streamPathUrl);
+                localhostStreamUrl = "http://127.0.0.1:" + u.getPort() + u.getPath();
                 isLocal = isLocalAddress(u.getHost());
             } catch (Throwable ignored) {}
 
-            String activeUrl = (isLocal && localhostFrameUrl != null) ? localhostFrameUrl : frameUrl;
-            System.out.println("[SpatialStream-Receiver] Starting receiver for " + activeUrl + " (isLocal=" + isLocal + ")");
+            String activeUrl = (isLocal && localhostStreamUrl != null) ? localhostStreamUrl : streamPathUrl;
+            System.out.println("[SpatialStream-Receiver] Starting 30+ FPS receiver for " + activeUrl + " (isLocal=" + isLocal + ")");
 
             int consecutiveErrors = 0;
             while (running && !screen.isClosing && !screen.isFullyClosed()) {
+                HttpURLConnection conn = null;
                 try {
                     URI uri = URI.create(activeUrl);
-                    HttpURLConnection conn = (HttpURLConnection) uri.toURL().openConnection();
+                    conn = (HttpURLConnection) uri.toURL().openConnection();
                     conn.setConnectTimeout(2500);
-                    conn.setReadTimeout(3000);
+                    conn.setReadTimeout(6000); // Continuous stream read timeout
                     conn.setRequestMethod("GET");
                     conn.connect();
 
                     int code = conn.getResponseCode();
                     if (code == 200) {
                         consecutiveErrors = 0;
-                        try (InputStream in = conn.getInputStream()) {
-                            byte[] bytes = in.readAllBytes();
-                            if (bytes.length > 80) { // Ignore fallback 68-byte placeholder PNG
-                                NativeImage img = NativeImage.read(new ByteArrayInputStream(bytes));
-                                if (img != null) {
-                                    Minecraft.getInstance().execute(() -> {
-                                        if (!running) {
-                                            img.close();
-                                            return;
+                        try (InputStream in = new BufferedInputStream(conn.getInputStream(), 65536)) {
+                            while (running && !screen.isClosing && !screen.isFullyClosed()) {
+                                byte[] frameBytes = readMultipartFrame(in);
+                                if (frameBytes == null) break; // stream ended or disconnected
+                                if (frameBytes.length > 80) { // ignore placeholder
+                                    NativeImage img = NativeImage.read(new ByteArrayInputStream(frameBytes));
+                                    if (img != null) {
+                                        NativeImage old = pendingFrame.getAndSet(img);
+                                        if (old != null) {
+                                            old.close();
                                         }
-                                        updateTexture(img);
-                                    });
+                                        Minecraft.getInstance().execute(this::applyPendingFrame);
+                                    }
                                 }
                             }
                         }
-                    } else if (localhostFrameUrl != null && !activeUrl.equals(localhostFrameUrl)) {
-                        activeUrl = localhostFrameUrl;
+                    } else if (localhostStreamUrl != null && !activeUrl.equals(localhostStreamUrl)) {
+                        activeUrl = localhostStreamUrl;
                     }
-                    conn.disconnect();
                 } catch (Throwable t) {
                     consecutiveErrors++;
                     if (consecutiveErrors >= 2) {
-                        if (localhostFrameUrl != null && !activeUrl.equals(localhostFrameUrl)) {
-                            System.out.println("[SpatialStream-Receiver] Primary connect failed, trying localhost: " + localhostFrameUrl);
-                            activeUrl = localhostFrameUrl;
-                        } else if (!activeUrl.equals(frameUrl)) {
-                            System.out.println("[SpatialStream-Receiver] Localhost connect failed, trying LAN: " + frameUrl);
-                            activeUrl = frameUrl;
+                        if (localhostStreamUrl != null && !activeUrl.equals(localhostStreamUrl)) {
+                            System.out.println("[SpatialStream-Receiver] Primary stream reconnecting via localhost: " + localhostStreamUrl);
+                            activeUrl = localhostStreamUrl;
+                        } else if (!activeUrl.equals(streamPathUrl)) {
+                            System.out.println("[SpatialStream-Receiver] Localhost reconnecting via LAN: " + streamPathUrl);
+                            activeUrl = streamPathUrl;
                         }
                         consecutiveErrors = 0;
-                    } else if (consecutiveErrors % 20 == 1) {
-                        System.out.println("[SpatialStream-Receiver] Connection error (" + activeUrl + "): " + t.getMessage());
+                    } else if (consecutiveErrors % 10 == 1) {
+                        System.out.println("[SpatialStream-Receiver] Stream connection retry (" + activeUrl + "): " + t.getMessage());
+                    }
+                } finally {
+                    if (conn != null) {
+                        try { conn.disconnect(); } catch (Throwable ignored) {}
                     }
                 }
 
-                try {
-                    Thread.sleep(100); // 10 FPS poll interval
-                } catch (InterruptedException e) {
-                    break;
+                if (running && !screen.isClosing && !screen.isFullyClosed()) {
+                    try {
+                        Thread.sleep(150); // brief pause before reconnecting if stream dropped
+                    } catch (InterruptedException e) {
+                        break;
+                    }
                 }
             }
             System.out.println("[SpatialStream-Receiver] Stopped receiver for screen " + screen.getId());
+        }
+
+        private static byte[] readMultipartFrame(InputStream in) throws IOException {
+            int contentLength = -1;
+            String line;
+            while ((line = readAsciiLine(in)) != null) {
+                if (line.isEmpty() || line.equals("\r")) {
+                    if (contentLength > 0) break;
+                    continue;
+                }
+                String lower = line.toLowerCase(Locale.ROOT);
+                if (lower.startsWith("content-length:")) {
+                    try {
+                        contentLength = Integer.parseInt(line.substring(15).trim());
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+            if (contentLength <= 0) return null;
+
+            byte[] data = in.readNBytes(contentLength);
+            // Read trailing CRLF
+            readAsciiLine(in);
+            return data;
+        }
+
+        private static String readAsciiLine(InputStream in) throws IOException {
+            StringBuilder sb = new StringBuilder(64);
+            int c;
+            while ((c = in.read()) != -1) {
+                if (c == '\n') break;
+                if (c != '\r') {
+                    sb.append((char) c);
+                }
+            }
+            if (c == -1 && sb.length() == 0) return null;
+            return sb.toString();
+        }
+
+        private void applyPendingFrame() {
+            NativeImage img = pendingFrame.getAndSet(null);
+            if (img != null) {
+                updateTexture(img);
+            }
         }
 
         private void updateTexture(NativeImage image) {
