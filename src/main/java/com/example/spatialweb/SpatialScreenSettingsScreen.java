@@ -294,7 +294,7 @@ public class SpatialScreenSettingsScreen extends Screen {
         );
 
         // 2. Navigation Shortcuts
-        int navY = this.urlRowY + 22;
+        int navY = this.urlRowY + 34;
         int navGap = 3;
         int navCount = 5;
         int navW = (innerW - navGap * (navCount - 1)) / navCount;
@@ -324,9 +324,10 @@ public class SpatialScreenSettingsScreen extends Screen {
         );
 
         // 3. Peer-to-Peer Stream Broadcast (Alpha)
-        int streamY = navY + 44;
+        int cardY = this.urlRowY + 58;
+        int streamY = cardY + 34;
         if (!this.targetScreen.isStreamViewer) {
-            int streamBtnW = 160;
+            int streamBtnW = 150;
             Component streamLabel = Component.literal(
                 this.targetScreen.isStreamBroadcasting
                     ? "§c🛑 Stop Broadcast"
@@ -1081,27 +1082,33 @@ public class SpatialScreenSettingsScreen extends Screen {
         int innerW = this.panelW - 24;
 
         if (activeTab == SettingsTab.WEB) {
-            graphics.text(this.font, "Website Address / Search:", contentX, this.urlRowY - 9, 0xFFD0D8E4, false);
-            graphics.text(this.font, "Quick Shortcuts:", contentX, this.urlRowY + 13, 0xFFD0D8E4, false);
+            graphics.text(this.font, "Website Address / Search:", contentX, this.urlRowY - 10, 0xFFD0D8E4, false);
+            graphics.text(this.font, "Quick Navigation:", contentX, this.urlRowY + 22, 0xFFD0D8E4, false);
 
             // Live Tab Broadcast Section Card
-            int cardY = this.urlRowY + 44;
-            int cardH = 58;
+            int cardY = this.urlRowY + 58;
+            int cardH = 68;
             graphics.fill(contentX, cardY, contentX + innerW, cardY + cardH, 0x33101E2E);
             graphics.outline(contentX, cardY, innerW, cardH, 0x4438E2FF);
 
-            graphics.text(this.font, "§b📡 Live Tab Broadcast (Peer-to-Peer)", contentX + 6, cardY + 6, 0xFFFFFFFF, false);
+            graphics.text(this.font, "§b📡 Live Tab Broadcast §7(Peer-to-Peer)", contentX + 6, cardY + 7, 0xFFFFFFFF, false);
 
             String statusMsg;
             if (this.targetScreen.isStreamBroadcasting) {
-                statusMsg = "§a● Currently broadcasting live tab to other players on LAN/Localhost";
+                statusMsg = "§a● Currently broadcasting live view to LAN players";
             } else if (this.targetScreen.isStreamViewer) {
-                statusMsg = "§e● Currently viewing live broadcast from §f" + this.targetScreen.getOwnerName();
+                statusMsg = "§e● Live Stream View-Only §7(Broadcast by §f" + this.targetScreen.getOwnerName() + "§7)";
             } else {
                 statusMsg = "§7● Standalone browser mode (Default independent tab)";
             }
-            graphics.text(this.font, statusMsg, contentX + 6, cardY + 18, 0xFFE2E8F0, false);
-            graphics.text(this.font, "§8Stream your view directly to all players with 100% sync and zero local browser lag.", contentX + 6, cardY + 44, 0xFF94A3B8, false);
+            graphics.text(this.font, statusMsg, contentX + 6, cardY + 21, 0xFFE2E8F0, false);
+
+            if (!this.targetScreen.isStreamViewer) {
+                graphics.text(this.font, "§8Remote viewers get synchronized video without browser lag.", contentX + 162, cardY + 39, 0xFF94A3B8, false);
+            } else {
+                graphics.text(this.font, "§8Controls are handled by the screen broadcaster.", contentX + 8, cardY + 39, 0xFF94A3B8, false);
+            }
+            graphics.text(this.font, "§8Transfers real-time video frames directly over local network.", contentX + 6, cardY + 55, 0xFF64748B, false);
 
         } else if (activeTab == SettingsTab.APPEARANCE) {
             int contentW = Math.min(LEFT_COL_WIDTH, this.panelW - 150);

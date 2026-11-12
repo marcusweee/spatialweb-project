@@ -174,7 +174,7 @@ public final class SpatialStreamManager {
         private HttpServer server;
         private final String hostIp;
         private int port;
-        private volatile byte[] latestJpeg;
+        private volatile byte[] latestPngBytes;
         private long lastCaptureMs = 0L;
         private final List<OutputStream> activeClients = Collections.synchronizedList(new ArrayList<>());
 
@@ -199,25 +199,25 @@ public final class SpatialStreamManager {
             });
 
             server.createContext("/frame", exchange -> {
-                byte[] jpeg = latestJpeg;
-                if (jpeg == null) {
-                    for (int i = 0; i < 15 && latestJpeg == null; i++) {
+                byte[] png = latestPngBytes;
+                if (png == null) {
+                    for (int i = 0; i < 15 && latestPngBytes == null; i++) {
                         try {
                             Thread.sleep(40);
                         } catch (InterruptedException ignored) {}
                     }
-                    jpeg = latestJpeg;
+                    png = latestPngBytes;
                 }
-                if (jpeg == null) {
+                if (png == null) {
                     exchange.sendResponseHeaders(404, 0);
                     exchange.close();
                     return;
                 }
-                exchange.getResponseHeaders().set("Content-Type", "image/jpeg");
+                exchange.getResponseHeaders().set("Content-Type", "image/png");
                 exchange.getResponseHeaders().set("Cache-Control", "no-cache");
-                exchange.sendResponseHeaders(200, jpeg.length);
+                exchange.sendResponseHeaders(200, png.length);
                 try (OutputStream os = exchange.getResponseBody()) {
-                    os.write(jpeg);
+                    os.write(png);
                 }
             });
 
@@ -268,7 +268,7 @@ public final class SpatialStreamManager {
                     int outW = width / scale;
                     int outH = height / scale;
 
-                    BufferedImage img = new BufferedImage(outW, outH, BufferedImage.TYPE_INT_RGB);
+                    BufferedImage img = new BufferedImage(outW, outH, BufferedImage.TYPE_INT_ARGB);
                     int[] pixels = ((DataBufferInt) img.getRaster().getDataBuffer()).getData();
 
                     for (int y = 0; y < outH; y++) {
@@ -276,25 +276,26 @@ public final class SpatialStreamManager {
                         int dstRow = y * outW;
                         for (int x = 0; x < outW; x++) {
                             int idx = srcRow + (x * scale) * 4;
-                            int r = rawBytes[idx] & 0xFF;
+                            int b = rawBytes[idx] & 0xFF;
                             int g = rawBytes[idx + 1] & 0xFF;
-                            int b = rawBytes[idx + 2] & 0xFF;
-                            pixels[dstRow + x] = (r << 16) | (g << 8) | b;
+                            int r = rawBytes[idx + 2] & 0xFF;
+                            int a = rawBytes[idx + 3] & 0xFF;
+                            pixels[dstRow + x] = (a << 24) | (r << 16) | (g << 8) | b;
                         }
                     }
 
                     ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                    ImageIO.write(img, "jpg", baos);
-                    byte[] jpeg = baos.toByteArray();
-                    this.latestJpeg = jpeg;
+                    ImageIO.write(img, "png", baos);
+                    byte[] png = baos.toByteArray();
+                    this.latestPngBytes = png;
 
                     // Push to active MJPEG streams
                     synchronized (activeClients) {
                         for (int i = activeClients.size() - 1; i >= 0; i--) {
                             OutputStream os = activeClients.get(i);
                             try {
-                                os.write(("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + jpeg.length + "\r\n\r\n").getBytes());
-                                os.write(jpeg);
+                                os.write(("--frame\r\nContent-Type: image/png\r\nContent-Length: " + png.length + "\r\n\r\n").getBytes());
+                                os.write(png);
                                 os.write("\r\n".getBytes());
                                 os.flush();
                             } catch (Throwable disconnect) {
