@@ -1,7 +1,6 @@
 package com.example.spatialweb.server;
 
 import com.example.spatialweb.network.SpatialC2SPayload;
-import com.example.spatialweb.network.SpatialNetworking;
 import com.example.spatialweb.network.SpatialS2CPayload;
 import com.example.spatialweb.network.SpatialScreenData;
 import com.google.gson.Gson;
@@ -10,6 +9,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.networking.v1.ClientboundPlayChannelEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.server.MinecraftServer;
@@ -44,6 +44,12 @@ public class SpatialServerManager {
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
             ServerPlayer player = handler.getPlayer();
             server.execute(() -> syncPlayer(player, server));
+        });
+
+        ClientboundPlayChannelEvents.REGISTER.register((handler, sender, server, channels) -> {
+            if (channels.contains(SpatialS2CPayload.TYPE.id())) {
+                server.execute(() -> syncPlayer(handler.getPlayer(), server));
+            }
         });
 
         ServerPlayNetworking.registerGlobalReceiver(SpatialC2SPayload.TYPE, (payload, context) -> {
@@ -90,6 +96,7 @@ public class SpatialServerManager {
         );
 
         ServerPlayNetworking.send(player, payload);
+        System.out.println("[SpatialWeb Server] Synced " + list.size() + " screens to " + player.getName().getString() + " (dim=" + dim + ")");
     }
 
     private static void handleC2S(SpatialC2SPayload payload, ServerPlayer player, MinecraftServer server) {
@@ -120,6 +127,7 @@ public class SpatialServerManager {
                     null
                 );
                 broadcastToDimension(server, dim, s2c, null);
+                System.out.println("[SpatialWeb Server] Screen created: " + screen.id + " by " + player.getName().getString() + " at (" + screen.x + "," + screen.y + "," + screen.z + ") in " + dim);
             }
             case UPDATE_TRANSFORM -> {
                 if (payload.screenId() == null) return;

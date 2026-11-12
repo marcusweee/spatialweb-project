@@ -5,6 +5,7 @@ import java.util.UUID;
 
 public record SpatialScreenData(
     UUID id,
+    String dimension,
     UUID ownerUuid,
     String ownerName,
     String url,
@@ -19,6 +20,7 @@ public record SpatialScreenData(
 ) {
     public void write(FriendlyByteBuf buf) {
         buf.writeUUID(id);
+        buf.writeUtf(dimension != null ? dimension : "minecraft:overworld");
         buf.writeUUID(ownerUuid);
         buf.writeUtf(ownerName != null ? ownerName : "Player");
         buf.writeUtf(url != null ? url : "https://www.google.com");
@@ -44,6 +46,7 @@ public record SpatialScreenData(
 
     public static SpatialScreenData read(FriendlyByteBuf buf) {
         UUID id = buf.readUUID();
+        String dimension = buf.readUtf();
         UUID ownerUuid = buf.readUUID();
         String ownerName = buf.readUtf();
         String url = buf.readUtf();
@@ -64,7 +67,7 @@ public record SpatialScreenData(
         boolean isMinimized = buf.readBoolean();
 
         return new SpatialScreenData(
-            id, ownerUuid, ownerName, url,
+            id, dimension, ownerUuid, ownerName, url,
             x, y, z, yaw, pitch, roll, width, height,
             isLocked, isFollowing, followingPlayerUuid,
             followOffsetX, followOffsetY, followOffsetZ,

@@ -227,15 +227,44 @@ public class SpatialScreen {
         return this.currentUrl != null ? this.currentUrl : "https://www.google.com";
     }
 
+    private String lastSyncedUrl = "https://www.google.com";
+    private long lastUrlCheckMs = 0L;
+
     public void loadUrl(String rawInput) {
+        loadUrl(rawInput, true);
+    }
+
+    public void loadUrl(String rawInput, boolean syncToServer) {
         String normalized = normalizeUrl(rawInput);
         if (normalized.isEmpty()) return;
         this.currentUrl = normalized;
+        this.lastSyncedUrl = normalized;
         if (this.browser != null) {
             SpatialBrowserKeyBridge.loadUrl(this.browser, normalized);
             this.lastSentAudioGain = -1.0f;
         }
-        SpatialSessionManager.markDirty();
+        if (syncToServer && com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable() && canLocalPlayerModify()) {
+            com.example.spatialweb.network.SpatialClientNetworking.sendNavigateUrl(this.id, normalized);
+        } else if (!syncToServer) {
+            // Already synced from remote server
+        } else {
+            SpatialSessionManager.markDirty();
+        }
+    }
+
+    public void checkUrlSyncThrottled() {
+        long now = System.currentTimeMillis();
+        if (now - lastUrlCheckMs < 1000L) return;
+        lastUrlCheckMs = now;
+        if (this.browser == null || this.isClosing) return;
+        String live = SpatialBrowserKeyBridge.getUrl(this.browser);
+        if (live != null && !live.isBlank() && !live.equals(this.lastSyncedUrl)) {
+            this.currentUrl = live;
+            this.lastSyncedUrl = live;
+            if (com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable() && canLocalPlayerModify()) {
+                com.example.spatialweb.network.SpatialClientNetworking.sendNavigateUrl(this.id, live);
+            }
+        }
     }
 
     public static String normalizeUrl(String rawInput) {
@@ -452,7 +481,7 @@ public class SpatialScreen {
         Minecraft client = Minecraft.getInstance();
         if (client == null) return true;
         if (client.hasSingleplayerServer()) return true;
-        return com.example.spatialweb.network.SpatialNetworking.isClientOp();
+        return com.example.spatialweb.network.SpatialClientNetworking.isClientOp();
     }
 
     public boolean isLocalPlayerOwnerOrOp() {
@@ -591,6 +620,7 @@ public class SpatialScreen {
         float lifeTarget = isClosing ? 0.0f : 1.0f;
         float lifeSpeed = isClosing ? 4.8f : 3.6f;
         screenLifeProgress = approach(screenLifeProgress, lifeTarget, dt * lifeSpeed);
+        checkUrlSyncThrottled();
 
         if (currentRotAxis != RotAxis.NONE
             && System.currentTimeMillis() - lastRotationActivityMs >= ROTATION_IDLE_TIMEOUT_MS) {
@@ -994,7 +1024,7 @@ public class SpatialScreen {
         }
     }
 
-    private void syncBrowserSizeThrottled(boolean force) {
+    public void syncBrowserSizeThrottled(boolean force) {
         if (this.browser == null) return;
         int pxW = Math.max(120, Math.min(3840, (int) (width * PIXELS_PER_UNIT)));
         int pxH = Math.max(80, Math.min(2160, (int) (height * PIXELS_PER_UNIT)));

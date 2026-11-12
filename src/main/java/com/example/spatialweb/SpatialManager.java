@@ -68,12 +68,11 @@ public class SpatialManager {
             "https://www.google.com"
         );
         SCREENS.add(screen);
-        if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
-            com.example.spatialweb.network.SpatialNetworking.sendCreateScreen(screen);
-        } else {
+        com.example.spatialweb.network.SpatialClientNetworking.sendCreateScreen(screen);
+        if (!com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable()) {
             SpatialSessionManager.markDirty();
         }
-        System.out.println("[SpatialWeb] Spawned screen #" + SCREENS.size() + " at " + spawnPos);
+        System.out.println("[SpatialWeb] Spawned screen #" + SCREENS.size() + " at " + spawnPos + " (id=" + screen.id + ")");
     }
 
     public static void deleteLookedAtScreen() {
@@ -95,12 +94,12 @@ public class SpatialManager {
                 target.endManipulation();
                 activeManipulatedScreen = null;
             }
-            if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
-                com.example.spatialweb.network.SpatialNetworking.sendDeleteScreen(target.getId());
-            }
+            com.example.spatialweb.network.SpatialClientNetworking.sendDeleteScreen(target.getId());
             target.beginClose();
             currentHit = null;
-            SpatialSessionManager.markDirty();
+            if (!com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable()) {
+                SpatialSessionManager.markDirty();
+            }
         }
     }
 
@@ -112,9 +111,7 @@ public class SpatialManager {
             activeManipulatedScreen = null;
         }
 
-        if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
-            com.example.spatialweb.network.SpatialNetworking.sendDeleteAllScreens();
-        }
+        com.example.spatialweb.network.SpatialClientNetworking.sendDeleteAllScreens();
 
         int count = 0;
         for (SpatialScreen screen : SCREENS) {
@@ -124,7 +121,9 @@ public class SpatialManager {
             }
         }
         currentHit = null;
-        SpatialSessionManager.markDirty();
+        if (!com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable()) {
+            SpatialSessionManager.markDirty();
+        }
         if (client != null && client.player != null && count > 0) {
             client.player.playSound(
                 net.minecraft.sounds.SoundEvents.ITEM_BREAK.value(),
@@ -156,6 +155,12 @@ public class SpatialManager {
 
     public static void tick(Minecraft client) {
         SpatialSessionManager.tick(client);
+
+        if (!com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable() && client.player != null) {
+            if (net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking.canSend(com.example.spatialweb.network.SpatialC2SPayload.TYPE)) {
+                com.example.spatialweb.network.SpatialClientNetworking.sendRequestSync();
+            }
+        }
 
         if (client.player == null || client.level == null) {
             unfocusKeyboard();
@@ -208,7 +213,7 @@ public class SpatialManager {
 
         if (activeManipulatedScreen != null) {
             activeManipulatedScreen.updateDragAndResize(eye, look);
-            com.example.spatialweb.network.SpatialNetworking.sendThrottledUpdateTransform(activeManipulatedScreen);
+            com.example.spatialweb.network.SpatialClientNetworking.sendThrottledUpdateTransform(activeManipulatedScreen);
         }
 
         SpatialScreen.RayHit closest = null;
@@ -305,8 +310,8 @@ public class SpatialManager {
         int button = buttonInfo.button();
         if (action == InputConstants.RELEASE) {
             if (button == InputConstants.MOUSE_BUTTON_LEFT && activeManipulatedScreen != null) {
-                if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
-                    com.example.spatialweb.network.SpatialNetworking.sendUpdateTransform(activeManipulatedScreen);
+                if (com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable()) {
+                    com.example.spatialweb.network.SpatialClientNetworking.sendUpdateTransform(activeManipulatedScreen);
                 }
                 activeManipulatedScreen.endManipulation();
                 activeManipulatedScreen = null;
@@ -356,8 +361,8 @@ public class SpatialManager {
                             )
                         );
                     }
-                    if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
-                        com.example.spatialweb.network.SpatialNetworking.sendToggleLock(screen.getId(), screen.isLocked);
+                    if (com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable()) {
+                        com.example.spatialweb.network.SpatialClientNetworking.sendToggleLock(screen.getId(), screen.isLocked);
                     } else {
                         SpatialSessionManager.markDirty();
                     }
@@ -370,8 +375,8 @@ public class SpatialManager {
                         return true;
                     }
                     screen.toggleMinimized();
-                    if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
-                        com.example.spatialweb.network.SpatialNetworking.sendToggleMinimize(screen.getId(), screen.isMinimized);
+                    if (com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable()) {
+                        com.example.spatialweb.network.SpatialClientNetworking.sendToggleMinimize(screen.getId(), screen.isMinimized);
                     }
                     return true;
                 } else if (zone == SpatialScreen.HitZone.FOLLOW_BUTTON) {
@@ -396,9 +401,9 @@ public class SpatialManager {
                             )
                         );
                     }
-                    if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
+                    if (com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable()) {
                         Vec3 off = screen.followOffset != null ? screen.followOffset : Vec3.ZERO;
-                        com.example.spatialweb.network.SpatialNetworking.sendToggleFollow(screen.getId(), screen.isFollowingPlayer, off.x, off.y, off.z);
+                        com.example.spatialweb.network.SpatialClientNetworking.sendToggleFollow(screen.getId(), screen.isFollowingPlayer, off.x, off.y, off.z);
                     }
                     return true;
                 } else if (zone == SpatialScreen.HitZone.TOP_BAR) {
@@ -473,8 +478,8 @@ public class SpatialManager {
                             )
                         );
                     }
-                    if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
-                        com.example.spatialweb.network.SpatialNetworking.sendToggleLock(screen.getId(), screen.isLocked);
+                    if (com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable()) {
+                        com.example.spatialweb.network.SpatialClientNetworking.sendToggleLock(screen.getId(), screen.isLocked);
                     } else {
                         SpatialSessionManager.markDirty();
                     }
@@ -501,9 +506,9 @@ public class SpatialManager {
                             )
                         );
                     }
-                    if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
+                    if (com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable()) {
                         Vec3 off = screen.followOffset != null ? screen.followOffset : Vec3.ZERO;
-                        com.example.spatialweb.network.SpatialNetworking.sendToggleFollow(screen.getId(), screen.isFollowingPlayer, off.x, off.y, off.z);
+                        com.example.spatialweb.network.SpatialClientNetworking.sendToggleFollow(screen.getId(), screen.isFollowingPlayer, off.x, off.y, off.z);
                     }
                     return true;
                 }
@@ -684,6 +689,7 @@ public class SpatialManager {
 
         if (serverScreens == null) return;
         for (var data : serverScreens) {
+            String dim = data.dimension() != null ? data.dimension() : (client.level != null ? client.level.dimension().identifier().toString() : "minecraft:overworld");
             SpatialScreen s = new SpatialScreen(
                 data.id(),
                 data.ownerUuid(),
@@ -693,7 +699,7 @@ public class SpatialManager {
                 data.yaw(), data.pitch(), data.roll(),
                 data.width(), data.height(),
                 data.url(),
-                client.level != null ? client.level.dimension().identifier().toString() : "minecraft:overworld"
+                dim
             );
             s.isFollowingPlayer = data.isFollowing();
             s.followingPlayerUuid = data.followingPlayerUuid();
@@ -710,6 +716,7 @@ public class SpatialManager {
         }
 
         Minecraft client = Minecraft.getInstance();
+        String dim = data.dimension() != null ? data.dimension() : (client.level != null ? client.level.dimension().identifier().toString() : "minecraft:overworld");
         SpatialScreen s = new SpatialScreen(
             data.id(),
             data.ownerUuid(),
@@ -719,13 +726,14 @@ public class SpatialManager {
             data.yaw(), data.pitch(), data.roll(),
             data.width(), data.height(),
             data.url(),
-            client.level != null ? client.level.dimension().identifier().toString() : "minecraft:overworld"
+            dim
         );
         s.isFollowingPlayer = data.isFollowing();
         s.followingPlayerUuid = data.followingPlayerUuid();
         s.followOffset = new Vec3(data.followOffsetX(), data.followOffsetY(), data.followOffsetZ());
         s.isMinimized = data.isMinimized();
         SCREENS.add(s);
+        System.out.println("[SpatialWeb] Added screen " + s.id + " spawned by " + s.getOwnerName() + " (dim=" + dim + ")");
     }
 
     public static void updateScreenTransformFromServer(com.example.spatialweb.network.SpatialScreenData data) {
@@ -739,9 +747,12 @@ public class SpatialManager {
                 s.width = data.width();
                 s.height = data.height();
                 s.updateRotationFromAngles();
+                s.syncBrowserSizeThrottled(false);
                 return;
             }
         }
+        // If not found locally yet, auto-add
+        addScreenFromServer(data);
     }
 
     public static void updateScreenLockFromServer(java.util.UUID id, boolean locked) {
@@ -776,7 +787,7 @@ public class SpatialManager {
     public static void navigateUrlFromServer(java.util.UUID id, String url) {
         for (SpatialScreen s : SCREENS) {
             if (s.id.equals(id)) {
-                s.loadUrl(url);
+                s.loadUrl(url, false);
                 return;
             }
         }

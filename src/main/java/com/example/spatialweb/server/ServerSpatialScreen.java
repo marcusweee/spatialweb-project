@@ -55,7 +55,7 @@ public class ServerSpatialScreen {
 
     public SpatialScreenData toData() {
         return new SpatialScreenData(
-            id, ownerUuid, ownerName, url,
+            id, dimension, ownerUuid, ownerName, url,
             x, y, z, yaw, pitch, roll, width, height,
             isLocked, isFollowing, followingPlayerUuid,
             followOffsetX, followOffsetY, followOffsetZ,

@@ -172,7 +172,7 @@ public final class SpatialSessionManager {
         String key = getWorldOrServerKey(client);
         if ("unknown".equals(key)) return;
 
-        if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
+        if (com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable()) {
             activeSessionKey = key;
             sessionLoaded = true;
             isDirty = false;
@@ -260,7 +260,7 @@ public final class SpatialSessionManager {
     }
 
     public static synchronized void saveSession(Minecraft client) {
-        if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
+        if (com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable()) {
             isDirty = false;
             return;
         }
