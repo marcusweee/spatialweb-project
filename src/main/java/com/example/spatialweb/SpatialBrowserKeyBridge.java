@@ -24,7 +24,7 @@ import java.util.regex.Pattern;
 
 public final class SpatialBrowserKeyBridge {
     public static final String CHROME_USER_AGENT =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
     private static final Component DUMMY_COMPONENT = new Component() {};
     private static final Unsafe UNSAFE;
@@ -117,16 +117,10 @@ public final class SpatialBrowserKeyBridge {
           try {
             const origOpen = window.open;
             window.open = function(url, target, features) {
-              if (!url || typeof url !== 'string') {
-                return { closed: false, focus() {}, blur() {}, close() {}, postMessage() {} };
+              if (origOpen) {
+                return origOpen.call(window, url, target, features);
               }
-              try {
-                const parsed = new URL(url, window.location.href);
-                if (parsed.origin === window.location.origin && origOpen) {
-                  return origOpen.call(window, url, target, features);
-                }
-              } catch (e) {}
-              return { closed: false, focus() {}, blur() {}, close() {}, postMessage() {}, location: { href: url } };
+              return { closed: false, focus() {}, blur() {}, close() {}, postMessage() {}, location: { href: url || '' } };
             };
           } catch (e) {}
 
@@ -617,6 +611,8 @@ public final class SpatialBrowserKeyBridge {
         String userHome = System.getProperty("user.home", "");
         if (!userHome.isBlank()) {
             roots.add(new File(userHome, "AppData/Roaming/PrismLauncher/instances/Test Raw/minecraft/config/mcef-modern/cache/WidevineCdm"));
+            roots.add(new File(userHome, "AppData/Roaming/PrismLauncher/instances/Test Raw2/minecraft/config/mcef-modern/cache/WidevineCdm"));
+            roots.add(new File(userHome, "AppData/Roaming/PrismLauncher/instances/26.3 -D/minecraft/config/mcef-modern/cache/WidevineCdm"));
             roots.add(new File(userHome, ".minecraft/config/mcef-modern/cache/WidevineCdm"));
         }
         for (File root : roots) {
@@ -672,19 +668,19 @@ public final class SpatialBrowserKeyBridge {
                         Object cmdLine = args[1];
                         if (cmdLine != null) {
                             appendSwitchWithValue(cmdLine, "autoplay-policy", "no-user-gesture-required");
-                            appendSwitchWithValue(cmdLine, "disable-features", "EncryptedMediaHdcpPolicyCheck,PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies");
-                            appendSwitchWithValue(cmdLine, "enable-features", "PlatformHEVCDecoderSupport,AudioServiceOutOfProcess");
-                            if (processType.isEmpty()) {
-                                appendSwitch(cmdLine, "enable-widevine-cdm");
-                                appendSwitchWithValue(cmdLine, "user-agent", CHROME_USER_AGENT);
-                                appendSwitchWithValue(cmdLine, "disable-blink-features", "AutomationControlled");
-                                appendSwitch(cmdLine, "allow-running-insecure-content");
+                            appendSwitchWithValue(cmdLine, "disable-features", "EncryptedMediaHdcpPolicyCheck,PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies,MediaFoundationD3D11VideoCapture");
+                            appendSwitchWithValue(cmdLine, "enable-features", "PlatformHEVCDecoderSupport,AudioServiceOutOfProcess,WidevineCdm");
+                            appendSwitch(cmdLine, "enable-widevine-cdm");
+                            appendSwitchWithValue(cmdLine, "user-agent", CHROME_USER_AGENT);
+                            appendSwitchWithValue(cmdLine, "disable-blink-features", "AutomationControlled");
+                            appendSwitch(cmdLine, "allow-running-insecure-content");
 
-                                File widevineDll = locateWidevineCdmDll();
-                                if (widevineDll != null) {
-                                    String wvVer = getWidevineVersion(widevineDll);
-                                    appendSwitchWithValue(cmdLine, "widevine-cdm-path", widevineDll.getAbsolutePath());
-                                    appendSwitchWithValue(cmdLine, "widevine-cdm-version", wvVer);
+                            File widevineDll = locateWidevineCdmDll();
+                            if (widevineDll != null) {
+                                String wvVer = getWidevineVersion(widevineDll);
+                                appendSwitchWithValue(cmdLine, "widevine-cdm-path", widevineDll.getAbsolutePath());
+                                appendSwitchWithValue(cmdLine, "widevine-cdm-version", wvVer);
+                                if (processType.isEmpty()) {
                                     System.out.println("[SpatialWeb] Registered Widevine CDM: " + widevineDll.getAbsolutePath() + " (v" + wvVer + ")");
                                 }
                             }
@@ -713,7 +709,7 @@ public final class SpatialBrowserKeyBridge {
             Method addAppHandler = cefAppClass.getMethod("addAppHandler", appHandlerInterface);
             addAppHandler.setAccessible(true);
             addAppHandler.invoke(null, appHandlerProxy);
-            System.out.println("[SpatialWeb] Configured CEF Widevine DRM & Chrome 146 User-Agent handler");
+            System.out.println("[SpatialWeb] Configured CEF Widevine DRM & Chrome User-Agent handler");
         } catch (Throwable error) {
             error.printStackTrace();
         }
@@ -733,8 +729,8 @@ public final class SpatialBrowserKeyBridge {
             List<String> argList = new ArrayList<>(List.of(
                 "--autoplay-policy=no-user-gesture-required",
                 "--enable-widevine-cdm",
-                "--disable-features=EncryptedMediaHdcpPolicyCheck,PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies",
-                "--enable-features=PlatformHEVCDecoderSupport,AudioServiceOutOfProcess",
+                "--disable-features=EncryptedMediaHdcpPolicyCheck,PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies,MediaFoundationD3D11VideoCapture",
+                "--enable-features=PlatformHEVCDecoderSupport,AudioServiceOutOfProcess,WidevineCdm",
                 "--user-agent=" + CHROME_USER_AGENT,
                 "--disable-blink-features=AutomationControlled",
                 "--allow-running-insecure-content"
@@ -747,14 +743,14 @@ public final class SpatialBrowserKeyBridge {
             }
             argsField.set(cefAppInstance, argList.toArray(new String[0]));
 
-            // Patch CefSettings on CefApp so user_agent_product ("MCEF-Modern/0") is replaced with real Chrome 146 UA
+            // Patch CefSettings on CefApp so user_agent_product ("MCEF-Modern/0") is replaced with empty string
             Field settingsField = cefAppClass.getDeclaredField("settings_");
             settingsField.setAccessible(true);
             Object settings = settingsField.get(cefAppInstance);
             if (settings != null) {
                 Class<?> settingsClass = settings.getClass();
                 setFieldIfPresent(settingsClass, settings, "user_agent", CHROME_USER_AGENT);
-                setFieldIfPresent(settingsClass, settings, "user_agent_product", null);
+                setFieldIfPresent(settingsClass, settings, "user_agent_product", "");
                 setFieldIfPresent(settingsClass, settings, "persist_session_cookies", Boolean.TRUE);
 
                 Field rootCacheField = settingsClass.getField("root_cache_path");
@@ -875,16 +871,8 @@ public final class SpatialBrowserKeyBridge {
                     String name = method.getName();
                     if ("onBeforePopup".equals(name) && args != null && args.length >= 3) {
                         Object cefBrowser = args[0];
-                        Object frame = args[1];
                         String targetUrl = args[2] instanceof String s ? s : null;
-                        boolean isMain = true;
-                        if (frame != null) {
-                            Object mainRes = invokeNoArg(frame, "isMain");
-                            if (mainRes instanceof Boolean b) {
-                                isMain = b;
-                            }
-                        }
-                        if (isMain && cefBrowser != null && targetUrl != null && !targetUrl.isBlank()) {
+                        if (cefBrowser != null && targetUrl != null && !targetUrl.isBlank()) {
                             Object curUrlObj = invokeNoArg(cefBrowser, "getURL");
                             String currentUrl = curUrlObj instanceof String s ? s : "";
                             if (shouldAllowMainFramePopupNavigation(currentUrl, targetUrl)) {
@@ -974,6 +962,8 @@ public final class SpatialBrowserKeyBridge {
             // Allow known OAuth / login / mainstream media domains
             return targetHost.equals("google.com")
                 || targetHost.equals("spotify.com")
+                || targetHost.equals("scdn.co")
+                || targetHost.equals("spotifycdn.com")
                 || targetHost.equals("facebook.com")
                 || targetHost.equals("fbcdn.net")
                 || targetHost.equals("crunchyroll.com")
