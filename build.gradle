@@ -1,0 +1,84 @@
+plugins {
+    id 'net.fabricmc.fabric-loom' version '1.18.2'
+    id 'maven-publish'
+}
+
+version = project.mod_version
+group = project.maven_group
+
+base {
+    archivesName = project.archives_base_name
+}
+
+repositories {
+    maven { url = uri('https://maven.dimaskama.net/releases') }
+    exclusiveContent {
+        forRepository {
+            maven { url = "https://api.modrinth.com/maven" }
+        }
+        filter {
+            includeGroup "maven.modrinth"
+        }
+    }
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+    implementation files("libs/mcef-modern-0.3.3+mc26.3.jcef146.0.10.jar")
+}
+
+processResources {
+    inputs.property "version", project.version
+    filesMatching("fabric.mod.json") {
+        expand "version": inputs.properties.version
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    it.options.release = 25
+}
+
+java {
+    withSourcesJar()
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
+}
+
+def prismModsDirs = [
+    file("C:/Users/marcu/AppData/Roaming/PrismLauncher/instances/Test Raw/minecraft/mods"),
+    file("C:/Users/marcu/AppData/Roaming/PrismLauncher/instances/26.3 -D/minecraft/mods")
+]
+
+tasks.register("deployToMods") {
+    dependsOn tasks.named("jar")
+    doLast {
+        def builtJar = tasks.named("jar").get().archiveFile.get().asFile
+        prismModsDirs.each { dir ->
+            if (dir.exists()) {
+                copy {
+                    from builtJar
+                    into dir
+                }
+                dir.listFiles()?.each { File f ->
+                    if (f.name.startsWith("spatialweb-") && f.name.endsWith(".jar") && f.name != builtJar.name) {
+                        if (!f.delete()) {
+                            // If locked by running Minecraft on Windows, delete as soon as unlocked
+                            def lockedPath = f.absolutePath.replace("'", "''")
+                            ProcessBuilder pb = new ProcessBuilder(
+                                "powershell", "-WindowStyle", "Hidden", "-NoProfile", "-Command",
+                                "for (\$i=0; \$i -lt 600; \$i++) { if (-not (Test-Path -LiteralPath '${lockedPath}')) { break }; try { Remove-Item -LiteralPath '${lockedPath}' -Force -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds 500 } }"
+                            )
+                            pb.start()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+tasks.named("build") {
+    finalizedBy tasks.named("deployToMods")
+}
