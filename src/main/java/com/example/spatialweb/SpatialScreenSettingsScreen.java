@@ -26,6 +26,19 @@ public class SpatialScreenSettingsScreen extends Screen {
         }
     }
 
+    public enum SettingsTab {
+        WEB("Web & Stream"),
+        APPEARANCE("Appearance"),
+        CONTROLS("Controls & Audio");
+
+        public final String displayName;
+        SettingsTab(String displayName) {
+            this.displayName = displayName;
+        }
+    }
+
+    private static SettingsTab activeTab = SettingsTab.WEB;
+
     private final SpatialScreen targetScreen;
     private EditBox urlBox;
     private EditBox rotStepBox;
@@ -45,7 +58,7 @@ public class SpatialScreenSettingsScreen extends Screen {
     private Button targetChromeTabBtn;
 
     private static final int MAX_PANEL_WIDTH = 418;
-    private static final int MAX_PANEL_HEIGHT = 232;
+    private static final int MAX_PANEL_HEIGHT = 236;
     private static final int LEFT_COL_WIDTH = 262;
 
     private static final float MIN_BORDER_THICK = 0.002f;
@@ -89,7 +102,7 @@ public class SpatialScreenSettingsScreen extends Screen {
     private boolean suppressStepResponder = false;
 
     private int wheelCenterX, wheelCenterY;
-    private static final int WHEEL_RADIUS = 40;
+    private static final int WHEEL_RADIUS = 38;
     private int valueBarX, valueBarY;
     private static final int VALUE_BAR_W = 12;
     private static final int VALUE_BAR_H = WHEEL_RADIUS * 2;
@@ -138,16 +151,12 @@ public class SpatialScreenSettingsScreen extends Screen {
             Component.empty(),
             Math.clamp(this.targetScreen.screenVolume, 0.0f, 1.0f)
         ) {
-            {
-                updateMessage();
-            }
-
+            { updateMessage(); }
             @Override
             protected void updateMessage() {
                 int pct = (int) Math.round(this.value * 100.0);
                 setMessage(Component.literal("Volume: " + pct + "%"));
             }
-
             @Override
             protected void applyValue() {
                 targetScreen.screenVolume = (float) this.value;
@@ -165,16 +174,12 @@ public class SpatialScreenSettingsScreen extends Screen {
             Component.empty(),
             initialDistNorm
         ) {
-            {
-                updateMessage();
-            }
-
+            { updateMessage(); }
             @Override
             protected void updateMessage() {
                 int blocks = (int) Math.round(4.0 + this.value * 44.0);
                 setMessage(Component.literal("Fade Dist: " + blocks + "m"));
             }
-
             @Override
             protected void applyValue() {
                 targetScreen.audioMaxDistance = (float) (4.0 + this.value * 44.0);
@@ -182,10 +187,9 @@ public class SpatialScreenSettingsScreen extends Screen {
             }
         });
 
-        // 3. Action Buttons
-        int btnY = innerY + 82;
-        boolean canLock = this.targetScreen.canLocalPlayerLock();
-        if (canLock) {
+        // 3. Unlock button (if allowed) + Done button
+        int btnY = innerY + innerH - 22;
+        if (this.targetScreen.canLocalPlayerLock()) {
             int halfW = (sliderW - 4) / 2;
             this.addRenderableWidget(
                 Button.builder(Component.literal("🔓 Unlock"), btn -> {
@@ -221,22 +225,59 @@ public class SpatialScreenSettingsScreen extends Screen {
     }
 
     private void initFullSettings() {
-        this.panelW = Math.min(MAX_PANEL_WIDTH, Math.max(320, this.width - 8));
-        this.panelH = Math.min(MAX_PANEL_HEIGHT, Math.max(200, this.height - 6));
+        this.panelW = Math.min(MAX_PANEL_WIDTH, Math.max(340, this.width - 16));
+        this.panelH = Math.min(MAX_PANEL_HEIGHT, Math.max(220, this.height - 12));
         this.panelX = Math.max(4, (this.width - this.panelW) / 2);
         this.panelY = Math.max(3, (this.height - this.panelH) / 2);
 
-        int contentX = this.panelX + 10;
-        int contentW = Math.min(LEFT_COL_WIDTH, this.panelW - 150);
+        int tabY = this.panelY + 18;
+        int tabGap = 3;
+        int tabW = (this.panelW - 16 - tabGap * 2) / 3;
 
-        // 1. Website Link / Address input box + "Go" button
-        this.urlRowY = this.panelY + 22;
-        int goBtnW = 34;
+        // Top Category Tab Buttons
+        for (int i = 0; i < SettingsTab.values().length; i++) {
+            SettingsTab tab = SettingsTab.values()[i];
+            int tx = this.panelX + 8 + i * (tabW + tabGap);
+            boolean isSel = (tab == activeTab);
+            String prefix = switch (tab) {
+                case WEB -> "🌐 ";
+                case APPEARANCE -> "🎨 ";
+                case CONTROLS -> "📐 ";
+            };
+            Component label = Component.literal((isSel ? "§b§l" : "§7") + prefix + tab.displayName);
+            this.addRenderableWidget(
+                Button.builder(label, btn -> {
+                    activeTab = tab;
+                    this.clearWidgets();
+                    this.init();
+                }).bounds(tx, tabY, tabW, 16).build()
+            );
+        }
+
+        // Initialize controls for active tab
+        switch (activeTab) {
+            case WEB -> initWebTab();
+            case APPEARANCE -> initAppearanceTab();
+            case CONTROLS -> initControlsTab();
+        }
+
+        // Bottom Action Bar: Lock & Done buttons
+        initBottomBar();
+    }
+
+    private void initWebTab() {
+        int innerX = this.panelX + 12;
+        int innerW = this.panelW - 24;
+        int startY = this.panelY + 40;
+
+        // 1. URL EditBox & Go button
+        int goBtnW = 38;
+        this.urlRowY = startY + 12;
         this.urlBox = new EditBox(
             this.font,
-            contentX,
+            innerX,
             this.urlRowY,
-            contentW - goBtnW - 4,
+            innerW - goBtnW - 4,
             16,
             Component.literal("Website URL")
         );
@@ -248,58 +289,252 @@ public class SpatialScreenSettingsScreen extends Screen {
 
         this.addRenderableWidget(
             Button.builder(Component.literal("Go"), btn -> applyUrlAndClose())
-                .bounds(contentX + contentW - goBtnW, this.urlRowY, goBtnW, 16)
+                .bounds(innerX + innerW - goBtnW, this.urlRowY, goBtnW, 16)
                 .build()
         );
 
-        // 2. Quick browser navigation bar (< Back, Forward >, Reload, Google)
-        int navY = this.urlRowY + 18;
+        // 2. Navigation Shortcuts
+        int navY = this.urlRowY + 22;
         int navGap = 3;
-        int navBtnW = (contentW - navGap * 3) / 4;
+        int navCount = 5;
+        int navW = (innerW - navGap * (navCount - 1)) / navCount;
         this.addRenderableWidget(
-            Button.builder(Component.literal("< Back"), btn -> {
-                SpatialBrowserKeyBridge.goBack(this.targetScreen.browser);
-            }).bounds(contentX, navY, navBtnW, 15).build()
+            Button.builder(Component.literal("< Back"), btn -> SpatialBrowserKeyBridge.goBack(this.targetScreen.browser))
+                .bounds(innerX, navY, navW, 16).build()
         );
         this.addRenderableWidget(
-            Button.builder(Component.literal("Forward >"), btn -> {
-                SpatialBrowserKeyBridge.goForward(this.targetScreen.browser);
-            }).bounds(contentX + (navBtnW + navGap), navY, navBtnW, 15).build()
+            Button.builder(Component.literal("Forward >"), btn -> SpatialBrowserKeyBridge.goForward(this.targetScreen.browser))
+                .bounds(innerX + (navW + navGap), navY, navW, 16).build()
         );
         this.addRenderableWidget(
-            Button.builder(Component.literal("Reload"), btn -> {
-                SpatialBrowserKeyBridge.reload(this.targetScreen.browser);
-            }).bounds(contentX + (navBtnW + navGap) * 2, navY, navBtnW, 15).build()
+            Button.builder(Component.literal("↻ Reload"), btn -> SpatialBrowserKeyBridge.reload(this.targetScreen.browser))
+                .bounds(innerX + (navW + navGap) * 2, navY, navW, 16).build()
         );
         this.addRenderableWidget(
             Button.builder(Component.literal("Google"), btn -> {
                 this.urlBox.setValue("https://www.google.com");
                 this.targetScreen.loadUrl("https://www.google.com");
-            }).bounds(contentX + (navBtnW + navGap) * 3, navY, navBtnW, 15).build()
+            }).bounds(innerX + (navW + navGap) * 3, navY, navW, 16).build()
+        );
+        this.addRenderableWidget(
+            Button.builder(Component.literal("YouTube"), btn -> {
+                this.urlBox.setValue("https://www.youtube.com");
+                this.targetScreen.loadUrl("https://www.youtube.com");
+            }).bounds(innerX + (navW + navGap) * 4, navY, navW, 16).build()
         );
 
-        // 3. Per-Screen Spatial Audio Controls (Volume + Fade Distance)
-        this.audioRowY = navY + 25;
-        int sliderW = (contentW - 4) / 2;
+        // 3. Peer-to-Peer Stream Broadcast (Alpha)
+        int streamY = navY + 44;
+        if (!this.targetScreen.isStreamViewer) {
+            int streamBtnW = 160;
+            Component streamLabel = Component.literal(
+                this.targetScreen.isStreamBroadcasting
+                    ? "§c🛑 Stop Broadcast"
+                    : "§a📡 Broadcast Tab (Alpha)"
+            );
+            this.addRenderableWidget(
+                Button.builder(streamLabel, btn -> {
+                    if (this.targetScreen.isStreamBroadcasting) {
+                        SpatialStreamManager.stopBroadcasting(this.targetScreen);
+                    } else {
+                        SpatialStreamManager.startBroadcasting(this.targetScreen);
+                    }
+                    this.clearWidgets();
+                    this.init();
+                }).bounds(innerX + 6, streamY, streamBtnW, 18).build()
+            );
+        }
+
+        if (this.urlBox != null) {
+            this.setInitialFocus(this.urlBox);
+        }
+    }
+
+    private void initAppearanceTab() {
+        int contentX = this.panelX + 12;
+        int contentW = Math.min(LEFT_COL_WIDTH, this.panelW - 150);
+        int startY = this.panelY + 40;
+
+        // 1. Border Settings: Toggle + Opacity + Thickness
+        this.borderRowSettingsY = startY + 12;
+        int toggleW = 68;
+        int borderSlidersW = (contentW - toggleW - 6) / 2;
+
+        this.borderToggleBtn = Button.builder(getBorderToggleLabel(), btn -> {
+            this.targetScreen.borderEnabled = !this.targetScreen.borderEnabled;
+            btn.setMessage(getBorderToggleLabel());
+        }).bounds(contentX, this.borderRowSettingsY, toggleW, 16).build();
+        this.addRenderableWidget(this.borderToggleBtn);
 
         this.addRenderableWidget(new AbstractSliderButton(
-            contentX,
+            contentX + toggleW + 3,
+            this.borderRowSettingsY,
+            borderSlidersW,
+            16,
+            Component.empty(),
+            Math.clamp(this.targetScreen.borderOpacity, 0.0f, 1.0f)
+        ) {
+            { updateMessage(); }
+            @Override
+            protected void updateMessage() {
+                int pct = (int) Math.round(this.value * 100.0);
+                setMessage(Component.literal("Alpha: " + pct + "%"));
+            }
+            @Override
+            protected void applyValue() {
+                targetScreen.borderOpacity = (float) this.value;
+            }
+        });
+
+        double initialThickNorm = Math.clamp(
+            (this.targetScreen.borderThickness - MIN_BORDER_THICK) / (MAX_BORDER_THICK - MIN_BORDER_THICK),
+            0.0f,
+            1.0f
+        );
+        this.addRenderableWidget(new AbstractSliderButton(
+            contentX + toggleW + 3 + borderSlidersW + 3,
+            this.borderRowSettingsY,
+            borderSlidersW,
+            16,
+            Component.empty(),
+            initialThickNorm
+        ) {
+            { updateMessage(); }
+            @Override
+            protected void updateMessage() {
+                float val = (float) (MIN_BORDER_THICK + this.value * (MAX_BORDER_THICK - MIN_BORDER_THICK));
+                int mm = (int) Math.round(val * 1000.0f);
+                setMessage(Component.literal("Size: " + mm + "mm"));
+            }
+            @Override
+            protected void applyValue() {
+                targetScreen.borderThickness = (float) (MIN_BORDER_THICK + this.value * (MAX_BORDER_THICK - MIN_BORDER_THICK));
+            }
+        });
+
+        // 2. Custom Color Rows
+        this.colorsStartY = this.borderRowSettingsY + 26;
+        int swatchW = 16;
+        int hexW = 54;
+        int presetBtnW = 76;
+        int rightControlsStart = contentX + 62;
+
+        // Row A: Border Color
+        int borderRowY = this.colorsStartY + 4;
+        this.borderSwatchX = contentX + 42;
+        this.borderSwatchY = borderRowY;
+        this.borderHexBox = createHexBox(
+            rightControlsStart + swatchW + 3,
+            borderRowY,
+            hexW,
+            this.targetScreen.borderColor,
+            ColorTarget.BORDER
+        );
+        this.addRenderableWidget(this.borderHexBox);
+        this.borderPresetBtn = Button.builder(
+            Component.literal("Preset: " + findPresetName(this.targetScreen.borderColor)),
+            btn -> {
+                selectColorTarget(ColorTarget.BORDER);
+                int next = nextPresetColor(this.targetScreen.borderColor);
+                applyColorToTarget(ColorTarget.BORDER, next, true, true);
+            }
+        ).bounds(rightControlsStart + swatchW + 3 + hexW + 3, borderRowY, presetBtnW, 16).build();
+        this.addRenderableWidget(this.borderPresetBtn);
+
+        // Row B: Highlight Glow Color
+        int highlightRowY = borderRowY + 18;
+        this.highlightSwatchX = contentX + 42;
+        this.highlightSwatchY = highlightRowY;
+        this.highlightHexBox = createHexBox(
+            rightControlsStart + swatchW + 3,
+            highlightRowY,
+            hexW,
+            this.targetScreen.highlightColor,
+            ColorTarget.HIGHLIGHT
+        );
+        this.addRenderableWidget(this.highlightHexBox);
+        this.highlightPresetBtn = Button.builder(
+            Component.literal("Preset: " + findPresetName(this.targetScreen.highlightColor)),
+            btn -> {
+                selectColorTarget(ColorTarget.HIGHLIGHT);
+                int next = nextPresetColor(this.targetScreen.highlightColor);
+                applyColorToTarget(ColorTarget.HIGHLIGHT, next, true, true);
+            }
+        ).bounds(rightControlsStart + swatchW + 3 + hexW + 3, highlightRowY, presetBtnW, 16).build();
+        this.addRenderableWidget(this.highlightPresetBtn);
+
+        // Row C: Corner & Move Bar Color
+        int chromeRowY = highlightRowY + 18;
+        this.chromeSwatchX = contentX + 42;
+        this.chromeSwatchY = chromeRowY;
+        this.chromeHexBox = createHexBox(
+            rightControlsStart + swatchW + 3,
+            chromeRowY,
+            hexW,
+            this.targetScreen.chromeColor,
+            ColorTarget.CHROME
+        );
+        this.addRenderableWidget(this.chromeHexBox);
+        this.chromePresetBtn = Button.builder(
+            Component.literal("Preset: " + findPresetName(this.targetScreen.chromeColor)),
+            btn -> {
+                selectColorTarget(ColorTarget.CHROME);
+                int next = nextPresetColor(this.targetScreen.chromeColor);
+                applyColorToTarget(ColorTarget.CHROME, next, true, true);
+            }
+        ).bounds(rightControlsStart + swatchW + 3 + hexW + 3, chromeRowY, presetBtnW, 16).build();
+        this.addRenderableWidget(this.chromePresetBtn);
+
+        // 3. Right Column: Color Wheel Sub-Tabs + HSV Wheel + Value Slider Bar
+        int rightColX = contentX + contentW + 12;
+        int rightColW = this.panelW - (rightColX - this.panelX) - 10;
+        int tabY = startY + 2;
+        int tabGap = 2;
+        int tabW = (rightColW - tabGap * 2) / 3;
+
+        this.targetBorderTabBtn = Button.builder(Component.literal("Border"), btn -> selectColorTarget(ColorTarget.BORDER))
+            .bounds(rightColX, tabY, tabW, 15)
+            .build();
+        this.targetHighlightTabBtn = Button.builder(Component.literal("Glow"), btn -> selectColorTarget(ColorTarget.HIGHLIGHT))
+            .bounds(rightColX + tabW + tabGap, tabY, tabW, 15)
+            .build();
+        this.targetChromeTabBtn = Button.builder(Component.literal("Handles"), btn -> selectColorTarget(ColorTarget.CHROME))
+            .bounds(rightColX + (tabW + tabGap) * 2, tabY, tabW, 15)
+            .build();
+        this.addRenderableWidget(this.targetBorderTabBtn);
+        this.addRenderableWidget(this.targetHighlightTabBtn);
+        this.addRenderableWidget(this.targetChromeTabBtn);
+        updateTargetTabLabels();
+
+        this.wheelCenterX = rightColX + WHEEL_RADIUS + 4;
+        this.wheelCenterY = tabY + 24 + WHEEL_RADIUS;
+        this.valueBarX = this.wheelCenterX + WHEEL_RADIUS + 8;
+        this.valueBarY = this.wheelCenterY - WHEEL_RADIUS;
+    }
+
+    private void initControlsTab() {
+        int innerX = this.panelX + 12;
+        int innerW = this.panelW - 24;
+        int startY = this.panelY + 40;
+
+        // 1. Spatial Audio (Volume & Fade Dist)
+        this.audioRowY = startY + 14;
+        int sliderW = (innerW - 6) / 2;
+
+        this.addRenderableWidget(new AbstractSliderButton(
+            innerX,
             this.audioRowY,
             sliderW,
             16,
             Component.empty(),
             Math.clamp(this.targetScreen.screenVolume, 0.0f, 1.0f)
         ) {
-            {
-                updateMessage();
-            }
-
+            { updateMessage(); }
             @Override
             protected void updateMessage() {
                 int pct = (int) Math.round(this.value * 100.0);
                 setMessage(Component.literal("Volume: " + pct + "%"));
             }
-
             @Override
             protected void applyValue() {
                 targetScreen.screenVolume = (float) this.value;
@@ -309,23 +544,19 @@ public class SpatialScreenSettingsScreen extends Screen {
 
         double initialDistNorm = Math.clamp((this.targetScreen.audioMaxDistance - 4.0f) / 44.0f, 0.0f, 1.0f);
         this.addRenderableWidget(new AbstractSliderButton(
-            contentX + sliderW + 4,
+            innerX + sliderW + 6,
             this.audioRowY,
             sliderW,
             16,
             Component.empty(),
             initialDistNorm
         ) {
-            {
-                updateMessage();
-            }
-
+            { updateMessage(); }
             @Override
             protected void updateMessage() {
                 int blocks = (int) Math.round(4.0 + this.value * 44.0);
                 setMessage(Component.literal("Fade Dist: " + blocks + "m"));
             }
-
             @Override
             protected void applyValue() {
                 targetScreen.audioMaxDistance = (float) (4.0 + this.value * 44.0);
@@ -333,15 +564,15 @@ public class SpatialScreenSettingsScreen extends Screen {
             }
         });
 
-        // 4. Rotation Offset (Degrees) & Block Grid Snap Controls
-        this.snapRowY = this.audioRowY + 26;
-        int rotLabelOffset = 30;
-        int rotBoxW = 32;
-        int rotPresetW = 42;
+        // 2. Rotation Step Controls
+        int rotSectionY = this.audioRowY + 34;
+        int rotLabelW = 58;
+        int rotBoxW = 42;
+        int rotPresetW = 54;
         this.rotStepBox = new EditBox(
             this.font,
-            contentX + rotLabelOffset,
-            this.snapRowY,
+            innerX + rotLabelW,
+            rotSectionY,
             rotBoxW,
             16,
             Component.literal("Deg")
@@ -370,27 +601,27 @@ public class SpatialScreenSettingsScreen extends Screen {
                 this.suppressStepResponder = false;
                 btn.setMessage(Component.literal(formatNumber(next) + "°"));
             }
-        ).bounds(contentX + rotLabelOffset + rotBoxW + 2, this.snapRowY, rotPresetW, 16).build();
+        ).bounds(innerX + rotLabelW + rotBoxW + 4, rotSectionY, rotPresetW, 16).build();
         this.addRenderableWidget(this.rotStepPresetBtn);
 
-        int gridStartX = contentX + rotLabelOffset + rotBoxW + 2 + rotPresetW + 4;
-        int gridToggleW = 58;
-        int gridBoxW = 28;
-        int gridPresetW = Math.max(36, contentW - (gridStartX - contentX) - gridToggleW - gridBoxW - 4);
-
+        // 3. Grid Snapping Controls
+        int gridSectionY = rotSectionY + 34;
+        int gridToggleW = 86;
+        int gridBoxW = 38;
+        int gridPresetW = 60;
         this.gridSnapToggleBtn = Button.builder(getGridSnapToggleLabel(), btn -> {
             this.targetScreen.gridSnapEnabled = !this.targetScreen.gridSnapEnabled;
             if (this.targetScreen.gridSnapEnabled) {
                 this.targetScreen.snapPositionToGrid();
             }
             btn.setMessage(getGridSnapToggleLabel());
-        }).bounds(gridStartX, this.snapRowY, gridToggleW, 16).build();
+        }).bounds(innerX, gridSectionY, gridToggleW, 16).build();
         this.addRenderableWidget(this.gridSnapToggleBtn);
 
         this.gridSizeBox = new EditBox(
             this.font,
-            gridStartX + gridToggleW + 2,
-            this.snapRowY,
+            innerX + gridToggleW + 4,
+            gridSectionY,
             gridBoxW,
             16,
             Component.literal("Grid")
@@ -425,232 +656,45 @@ public class SpatialScreenSettingsScreen extends Screen {
                 this.suppressStepResponder = false;
                 btn.setMessage(Component.literal(formatGridLabel(next)));
             }
-        ).bounds(gridStartX + gridToggleW + 2 + gridBoxW + 2, this.snapRowY, gridPresetW, 16).build();
+        ).bounds(innerX + gridToggleW + 4 + gridBoxW + 4, gridSectionY, gridPresetW, 16).build();
         this.addRenderableWidget(this.gridSizePresetBtn);
+    }
 
-        // 5. Screen Border Settings: Toggle + Border Opacity Slider + Border Thickness Slider
-        this.borderRowSettingsY = this.snapRowY + 26;
-        int toggleW = 70;
-        int borderSlidersW = (contentW - toggleW - 6) / 2;
-
-        this.borderToggleBtn = Button.builder(getBorderToggleLabel(), btn -> {
-            this.targetScreen.borderEnabled = !this.targetScreen.borderEnabled;
-            btn.setMessage(getBorderToggleLabel());
-        }).bounds(contentX, this.borderRowSettingsY, toggleW, 16).build();
-        this.addRenderableWidget(this.borderToggleBtn);
-
-        this.addRenderableWidget(new AbstractSliderButton(
-            contentX + toggleW + 3,
-            this.borderRowSettingsY,
-            borderSlidersW,
-            16,
-            Component.empty(),
-            Math.clamp(this.targetScreen.borderOpacity, 0.0f, 1.0f)
-        ) {
-            {
-                updateMessage();
-            }
-
-            @Override
-            protected void updateMessage() {
-                int pct = (int) Math.round(this.value * 100.0);
-                setMessage(Component.literal("Alpha: " + pct + "%"));
-            }
-
-            @Override
-            protected void applyValue() {
-                targetScreen.borderOpacity = (float) this.value;
-            }
-        });
-
-        double initialThickNorm = Math.clamp(
-            (this.targetScreen.borderThickness - MIN_BORDER_THICK) / (MAX_BORDER_THICK - MIN_BORDER_THICK),
-            0.0f,
-            1.0f
-        );
-        this.addRenderableWidget(new AbstractSliderButton(
-            contentX + toggleW + 3 + borderSlidersW + 3,
-            this.borderRowSettingsY,
-            borderSlidersW,
-            16,
-            Component.empty(),
-            initialThickNorm
-        ) {
-            {
-                updateMessage();
-            }
-
-            @Override
-            protected void updateMessage() {
-                float thickVal = (float) (MIN_BORDER_THICK + this.value * (MAX_BORDER_THICK - MIN_BORDER_THICK));
-                int mm = Math.max(2, Math.round(thickVal * 1000.0f));
-                setMessage(Component.literal("Size: " + mm + "mm"));
-            }
-
-            @Override
-            protected void applyValue() {
-                targetScreen.borderThickness = (float) (MIN_BORDER_THICK + this.value * (MAX_BORDER_THICK - MIN_BORDER_THICK));
-            }
-        });
-
-        // 6. Per-Screen Colors (Border Color, Highlight Glow Color, Corner & Bar Color)
-        this.colorsStartY = this.borderRowSettingsY + 26;
-        int hexW = 56;
-        int presetBtnW = 74;
-        int swatchW = 16;
-        int rightControlsStart = contentX + contentW - (swatchW + 3 + hexW + 3 + presetBtnW);
-
-        // Row A: Border Color
-        int borderRowY = this.colorsStartY;
-        this.borderSwatchX = rightControlsStart;
-        this.borderSwatchY = borderRowY;
-        this.borderHexBox = createHexBox(
-            rightControlsStart + swatchW + 3,
-            borderRowY,
-            hexW,
-            this.targetScreen.borderColor,
-            ColorTarget.BORDER
-        );
-        this.addRenderableWidget(this.borderHexBox);
-        this.borderPresetBtn = Button.builder(
-            Component.literal("Preset: " + findPresetName(this.targetScreen.borderColor)),
-            btn -> {
-                selectColorTarget(ColorTarget.BORDER);
-                int next = nextPresetColor(this.targetScreen.borderColor);
-                applyColorToTarget(ColorTarget.BORDER, next, true, true);
-            }
-        ).bounds(rightControlsStart + swatchW + 3 + hexW + 3, borderRowY, presetBtnW, 16).build();
-        this.addRenderableWidget(this.borderPresetBtn);
-
-        // Row B: Highlight Glow Color
-        int highlightRowY = borderRowY + 18;
-        this.highlightSwatchX = rightControlsStart;
-        this.highlightSwatchY = highlightRowY;
-        this.highlightHexBox = createHexBox(
-            rightControlsStart + swatchW + 3,
-            highlightRowY,
-            hexW,
-            this.targetScreen.highlightColor,
-            ColorTarget.HIGHLIGHT
-        );
-        this.addRenderableWidget(this.highlightHexBox);
-        this.highlightPresetBtn = Button.builder(
-            Component.literal("Preset: " + findPresetName(this.targetScreen.highlightColor)),
-            btn -> {
-                selectColorTarget(ColorTarget.HIGHLIGHT);
-                int next = nextPresetColor(this.targetScreen.highlightColor);
-                applyColorToTarget(ColorTarget.HIGHLIGHT, next, true, true);
-            }
-        ).bounds(rightControlsStart + swatchW + 3 + hexW + 3, highlightRowY, presetBtnW, 16).build();
-        this.addRenderableWidget(this.highlightPresetBtn);
-
-        // Row C: Corner & Move Bar Color
-        int chromeRowY = highlightRowY + 18;
-        this.chromeSwatchX = rightControlsStart;
-        this.chromeSwatchY = chromeRowY;
-        this.chromeHexBox = createHexBox(
-            rightControlsStart + swatchW + 3,
-            chromeRowY,
-            hexW,
-            this.targetScreen.chromeColor,
-            ColorTarget.CHROME
-        );
-        this.addRenderableWidget(this.chromeHexBox);
-        this.chromePresetBtn = Button.builder(
-            Component.literal("Preset: " + findPresetName(this.targetScreen.chromeColor)),
-            btn -> {
-                selectColorTarget(ColorTarget.CHROME);
-                int next = nextPresetColor(this.targetScreen.chromeColor);
-                applyColorToTarget(ColorTarget.CHROME, next, true, true);
-            }
-        ).bounds(rightControlsStart + swatchW + 3 + hexW + 3, chromeRowY, presetBtnW, 16).build();
-        this.addRenderableWidget(this.chromePresetBtn);
-
-        // 7. Right-Column Interactive Color Wheel Panel
-        int rightColX = contentX + contentW + 12;
-        int rightColW = this.panelW - (rightColX - this.panelX) - 10;
-        int tabY = this.panelY + 26;
-        int tabGap = 2;
-        int tabW = (rightColW - tabGap * 2) / 3;
-
-        this.targetBorderTabBtn = Button.builder(Component.literal("Border"), btn -> selectColorTarget(ColorTarget.BORDER))
-            .bounds(rightColX, tabY, tabW, 15)
-            .build();
-        this.targetHighlightTabBtn = Button.builder(Component.literal("Glow"), btn -> selectColorTarget(ColorTarget.HIGHLIGHT))
-            .bounds(rightColX + tabW + tabGap, tabY, tabW, 15)
-            .build();
-        this.targetChromeTabBtn = Button.builder(Component.literal("Handles"), btn -> selectColorTarget(ColorTarget.CHROME))
-            .bounds(rightColX + (tabW + tabGap) * 2, tabY, tabW, 15)
-            .build();
-        this.addRenderableWidget(this.targetBorderTabBtn);
-        this.addRenderableWidget(this.targetHighlightTabBtn);
-        this.addRenderableWidget(this.targetChromeTabBtn);
-        updateTargetTabLabels();
-
-        this.wheelCenterX = rightColX + WHEEL_RADIUS + 4;
-        this.wheelCenterY = tabY + 30 + WHEEL_RADIUS;
-        this.valueBarX = this.wheelCenterX + WHEEL_RADIUS + 10;
-        this.valueBarY = this.wheelCenterY - WHEEL_RADIUS;
-
-        // 8. Bottom Done & Lock buttons (aligned cleanly at bottom right or center)
+    private void initBottomBar() {
         int bottomY = this.panelY + this.panelH - 20;
-
-        if (!this.targetScreen.isStreamViewer) {
-            int streamBtnW = 126;
-            Component streamLabel = Component.literal(
-                this.targetScreen.isStreamBroadcasting
-                    ? "§c📡 Stop Broadcast"
-                    : "§b📡 Broadcast Tab"
-            );
-            this.addRenderableWidget(
-                Button.builder(streamLabel, btn -> {
-                    if (this.targetScreen.isStreamBroadcasting) {
-                        SpatialStreamManager.stopBroadcasting(this.targetScreen);
-                    } else {
-                        SpatialStreamManager.startBroadcasting(this.targetScreen);
-                    }
-                    this.clearWidgets();
-                    this.init();
-                }).bounds(contentX, bottomY, streamBtnW, 16).build()
-            );
-        }
-        int bottomBtnW = 96;
+        int doneW = 90;
         if (this.targetScreen.canLocalPlayerLock()) {
-            int lockBtnW = 54;
-            int rightActionW = bottomBtnW + lockBtnW + 4;
-            int startX = rightColX + (rightColW - rightActionW) / 2;
+            int lockBtnW = 76;
             this.addRenderableWidget(
-                Button.builder(Component.literal("🔒 Lock"), btn -> {
-                    targetScreen.setLocked(true);
+                Button.builder(Component.literal(this.targetScreen.isLocked ? "🔓 Unlock" : "🔒 Lock"), btn -> {
+                    boolean newLock = !this.targetScreen.isLocked;
+                    targetScreen.setLocked(newLock);
                     if (com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable()) {
-                        com.example.spatialweb.network.SpatialClientNetworking.sendToggleLock(targetScreen.getId(), true);
+                        com.example.spatialweb.network.SpatialClientNetworking.sendToggleLock(targetScreen.getId(), newLock);
                     } else {
                         SpatialSessionManager.markDirty();
                     }
                     Minecraft mc = Minecraft.getInstance();
                     if (mc.player != null) {
-                        mc.player.playSound(net.minecraft.sounds.SoundEvents.CHEST_LOCKED, 1.0f, 1.2f);
-                        mc.player.sendOverlayMessage(net.minecraft.network.chat.Component.literal("§6[SpatialWeb] §fScreen Locked by " + targetScreen.getOwnerName()));
+                        mc.player.playSound(newLock ? net.minecraft.sounds.SoundEvents.CHEST_LOCKED : net.minecraft.sounds.SoundEvents.IRON_TRAPDOOR_OPEN, 1.0f, newLock ? 1.2f : 1.5f);
+                        mc.player.sendOverlayMessage(net.minecraft.network.chat.Component.literal(newLock ? "§6[SpatialWeb] §fScreen Locked" : "§a[SpatialWeb] §fScreen Unlocked"));
                     }
                     this.clearWidgets();
                     this.init();
-                }).bounds(startX, bottomY, lockBtnW, 16).build()
+                }).bounds(this.panelX + 12, bottomY, lockBtnW, 16).build()
             );
+
             this.addRenderableWidget(
                 Button.builder(Component.literal("Done"), btn -> applyUrlAndClose())
-                    .bounds(startX + lockBtnW + 4, bottomY, bottomBtnW, 16)
+                    .bounds(this.panelX + this.panelW - 12 - doneW, bottomY, doneW, 16)
                     .build()
             );
         } else {
             this.addRenderableWidget(
                 Button.builder(Component.literal("Done"), btn -> applyUrlAndClose())
-                    .bounds(rightColX + (rightColW - bottomBtnW) / 2, bottomY, bottomBtnW, 16)
+                    .bounds(this.panelX + (this.panelW - doneW) / 2, bottomY, doneW, 16)
                     .build()
             );
-        }
-
-        if (this.urlBox != null) {
-            this.setInitialFocus(this.urlBox);
         }
     }
 
@@ -738,69 +782,57 @@ public class SpatialScreenSettingsScreen extends Screen {
     }
 
     private void applyColorToTarget(ColorTarget target, int rgb, boolean updateHexBox, boolean syncWheel) {
-        int masked = rgb & 0x00FFFFFF;
+        rgb = rgb & 0x00FFFFFF;
         switch (target) {
-            case BORDER -> {
-                this.targetScreen.borderColor = masked;
-                if (this.borderPresetBtn != null) {
-                    this.borderPresetBtn.setMessage(Component.literal("Preset: " + findPresetName(masked)));
-                }
-                if (updateHexBox && this.borderHexBox != null) {
-                    this.suppressHexResponder = true;
-                    this.borderHexBox.setValue(formatHex(masked));
-                    this.suppressHexResponder = false;
-                }
-            }
-            case HIGHLIGHT -> {
-                this.targetScreen.highlightColor = masked;
-                if (this.highlightPresetBtn != null) {
-                    this.highlightPresetBtn.setMessage(Component.literal("Preset: " + findPresetName(masked)));
-                }
-                if (updateHexBox && this.highlightHexBox != null) {
-                    this.suppressHexResponder = true;
-                    this.highlightHexBox.setValue(formatHex(masked));
-                    this.suppressHexResponder = false;
-                }
-            }
-            case CHROME -> {
-                this.targetScreen.chromeColor = masked;
-                if (this.chromePresetBtn != null) {
-                    this.chromePresetBtn.setMessage(Component.literal("Preset: " + findPresetName(masked)));
-                }
-                if (updateHexBox && this.chromeHexBox != null) {
-                    this.suppressHexResponder = true;
-                    this.chromeHexBox.setValue(formatHex(masked));
-                    this.suppressHexResponder = false;
-                }
+            case BORDER -> this.targetScreen.borderColor = rgb;
+            case HIGHLIGHT -> this.targetScreen.highlightColor = rgb;
+            case CHROME -> this.targetScreen.chromeColor = rgb;
+        }
+        if (updateHexBox) {
+            EditBox box = switch (target) {
+                case BORDER -> this.borderHexBox;
+                case HIGHLIGHT -> this.highlightHexBox;
+                case CHROME -> this.chromeHexBox;
+            };
+            if (box != null) {
+                this.suppressHexResponder = true;
+                box.setValue("#" + formatHex(rgb));
+                this.suppressHexResponder = false;
             }
         }
-        if (syncWheel && this.activeColorTarget == target) {
+        Button presetBtn = switch (target) {
+            case BORDER -> this.borderPresetBtn;
+            case HIGHLIGHT -> this.highlightPresetBtn;
+            case CHROME -> this.chromePresetBtn;
+        };
+        if (presetBtn != null) {
+            presetBtn.setMessage(Component.literal("Preset: " + findPresetName(rgb)));
+        }
+        if (syncWheel) {
             syncWheelFromTarget(target);
         }
     }
 
-    private Component getBorderToggleLabel() {
-        return Component.literal("Border: " + (this.targetScreen.borderEnabled ? "ON" : "OFF"));
-    }
-
-    private EditBox createHexBox(int x, int y, int width, int initialRgb, ColorTarget target) {
-        EditBox box = new EditBox(this.font, x, y, width, 16, Component.literal("#RRGGBB"));
+    private EditBox createHexBox(int x, int y, int w, int initialRgb, ColorTarget target) {
+        EditBox box = new EditBox(this.font, x, y, w, 16, Component.literal("Hex"));
         box.setMaxLength(7);
-        box.setValue(formatHex(initialRgb));
+        box.setValue("#" + formatHex(initialRgb));
         box.setResponder(text -> {
             if (this.suppressHexResponder) return;
             int parsed = parseHexColor(text);
             if (parsed >= 0) {
-                this.activeColorTarget = target;
-                updateTargetTabLabels();
                 applyColorToTarget(target, parsed, false, true);
             }
         });
         return box;
     }
 
+    private Component getBorderToggleLabel() {
+        return Component.literal("Border: " + (this.targetScreen.borderEnabled ? "ON" : "OFF"));
+    }
+
     private static String formatHex(int rgb) {
-        return String.format(Locale.ROOT, "#%06X", rgb & 0x00FFFFFF);
+        return String.format(Locale.ROOT, "%06X", rgb & 0x00FFFFFF);
     }
 
     private static int parseHexColor(String text) {
@@ -855,50 +887,53 @@ public class SpatialScreenSettingsScreen extends Screen {
             double mx = event.x();
             double my = event.y();
 
-            // Clicking a color swatch on the left selects that target for the color wheel
-            if (isInsideRect(mx, my, this.borderSwatchX, this.borderSwatchY, 16, 16)) {
-                selectColorTarget(ColorTarget.BORDER);
-                return true;
-            }
-            if (isInsideRect(mx, my, this.highlightSwatchX, this.highlightSwatchY, 16, 16)) {
-                selectColorTarget(ColorTarget.HIGHLIGHT);
-                return true;
-            }
-            if (isInsideRect(mx, my, this.chromeSwatchX, this.chromeSwatchY, 16, 16)) {
-                selectColorTarget(ColorTarget.CHROME);
-                return true;
-            }
+            if (activeTab == SettingsTab.APPEARANCE) {
+                if (isInsideRect(mx, my, this.borderSwatchX, this.borderSwatchY, 16, 16)) {
+                    selectColorTarget(ColorTarget.BORDER);
+                    return true;
+                }
+                if (isInsideRect(mx, my, this.highlightSwatchX, this.highlightSwatchY, 16, 16)) {
+                    selectColorTarget(ColorTarget.HIGHLIGHT);
+                    return true;
+                }
+                if (isInsideRect(mx, my, this.chromeSwatchX, this.chromeSwatchY, 16, 16)) {
+                    selectColorTarget(ColorTarget.CHROME);
+                    return true;
+                }
 
-            // Clicking inside the 2D HSV Color Wheel
-            double dx = mx - this.wheelCenterX;
-            double dy = my - this.wheelCenterY;
-            if (dx * dx + dy * dy <= (WHEEL_RADIUS + 4) * (WHEEL_RADIUS + 4)) {
-                this.draggingWheel = true;
-                this.draggingValueBar = false;
-                this.setDragging(true);
-                this.setFocused(null);
-                updateWheelFromMouse(mx, my);
-                return true;
-            }
+                // Clicking inside 2D HSV Color Wheel
+                double dx = mx - this.wheelCenterX;
+                double dy = my - this.wheelCenterY;
+                if (dx * dx + dy * dy <= (WHEEL_RADIUS + 4) * (WHEEL_RADIUS + 4)) {
+                    this.draggingWheel = true;
+                    this.draggingValueBar = false;
+                    this.setDragging(true);
+                    this.setFocused(null);
+                    updateWheelFromMouse(mx, my);
+                    return true;
+                }
 
-            // Clicking inside the Brightness (Value) Bar
-            if (isInsideRect(mx, my, this.valueBarX - 4, this.valueBarY - 4, VALUE_BAR_W + 8, VALUE_BAR_H + 8)) {
-                this.draggingValueBar = true;
-                this.draggingWheel = false;
-                this.setDragging(true);
-                this.setFocused(null);
-                updateValueBarFromMouse(my);
-                return true;
+                // Clicking inside Value Bar
+                if (isInsideRect(mx, my, this.valueBarX - 4, this.valueBarY - 4, VALUE_BAR_W + 8, VALUE_BAR_H + 8)) {
+                    this.draggingValueBar = true;
+                    this.draggingWheel = false;
+                    this.setDragging(true);
+                    this.setFocused(null);
+                    updateValueBarFromMouse(my);
+                    return true;
+                }
             }
         }
 
         boolean handled = super.mouseClicked(event, doubleClick);
-        if (this.borderHexBox != null && this.borderHexBox.isFocused()) {
-            selectColorTarget(ColorTarget.BORDER);
-        } else if (this.highlightHexBox != null && this.highlightHexBox.isFocused()) {
-            selectColorTarget(ColorTarget.HIGHLIGHT);
-        } else if (this.chromeHexBox != null && this.chromeHexBox.isFocused()) {
-            selectColorTarget(ColorTarget.CHROME);
+        if (activeTab == SettingsTab.APPEARANCE) {
+            if (this.borderHexBox != null && this.borderHexBox.isFocused()) {
+                selectColorTarget(ColorTarget.BORDER);
+            } else if (this.highlightHexBox != null && this.highlightHexBox.isFocused()) {
+                selectColorTarget(ColorTarget.HIGHLIGHT);
+            } else if (this.chromeHexBox != null && this.chromeHexBox.isFocused()) {
+                selectColorTarget(ColorTarget.CHROME);
+            }
         }
         return handled;
     }
@@ -908,15 +943,17 @@ public class SpatialScreenSettingsScreen extends Screen {
         if (isAudioOnly()) {
             return super.mouseDragged(event, dragX, dragY);
         }
-        double mx = event.x();
-        double my = event.y();
-        if (this.draggingWheel) {
-            updateWheelFromMouse(mx, my);
-            return true;
-        }
-        if (this.draggingValueBar) {
-            updateValueBarFromMouse(my);
-            return true;
+        if (activeTab == SettingsTab.APPEARANCE) {
+            double mx = event.x();
+            double my = event.y();
+            if (this.draggingWheel) {
+                updateWheelFromMouse(mx, my);
+                return true;
+            }
+            if (this.draggingValueBar) {
+                updateValueBarFromMouse(my);
+                return true;
+            }
         }
         return super.mouseDragged(event, dragX, dragY);
     }
@@ -940,7 +977,7 @@ public class SpatialScreenSettingsScreen extends Screen {
         double dy = my - this.wheelCenterY;
         double dist = Math.sqrt(dx * dx + dy * dy);
         this.wheelSaturation = Math.clamp((float) (dist / WHEEL_RADIUS), 0.0f, 1.0f);
-        double angle = Math.atan2(dy, dx); // [-PI, PI]
+        double angle = Math.atan2(dy, dx);
         float hue = (float) ((angle / (Math.PI * 2.0)) + 1.0) % 1.0f;
         this.wheelHue = hue;
         if (this.wheelValue < 0.04f) {
@@ -995,27 +1032,20 @@ public class SpatialScreenSettingsScreen extends Screen {
         int innerW = this.panelW - 16;
         int innerH = this.panelH - 28;
 
-        // Soft outer white glow frame around the settings modal
         graphics.fill(this.panelX - 2, this.panelY - 2, this.panelX + this.panelW + 2, this.panelY + this.panelH + 2, 0x18FFFFFF);
         graphics.fill(this.panelX - 1, this.panelY - 1, this.panelX + this.panelW + 1, this.panelY + this.panelH + 1, 0x55FFFFFF);
-        // Dark glass modal background
         graphics.fill(this.panelX, this.panelY, this.panelX + this.panelW, this.panelY + this.panelH, 0xEE10141C);
         graphics.outline(this.panelX, this.panelY, this.panelW, this.panelH, 0x99FFFFFF);
 
-        // Inner container
         graphics.fill(innerX, innerY, innerX + innerW, innerY + innerH, 0x331A2638);
         graphics.outline(innerX, innerY, innerW, innerH, 0x446A88AA);
 
-        // Header title
         graphics.centeredText(this.font, Component.literal("Spatial Audio Settings"), this.panelX + this.panelW / 2, this.panelY + 6, 0xFFFFFFFF);
 
-        // Lock status label
         String lockMsg = this.targetScreen.canLocalPlayerLock()
             ? "§6🔒 Screen is Locked"
             : "§6🔒 Screen Locked by §e" + this.targetScreen.getOwnerName();
         graphics.centeredText(this.font, Component.literal(lockMsg), this.panelX + this.panelW / 2, innerY + 6, 0xFFE2E8F0);
-
-        // Subtitle note
         graphics.centeredText(this.font, Component.literal("§7(Volume & distance are personal to you)"), this.panelX + this.panelW / 2, innerY + 20, 0xFF94A3B8);
     }
 
@@ -1024,109 +1054,126 @@ public class SpatialScreenSettingsScreen extends Screen {
             this.draggingWheel = false;
             this.draggingValueBar = false;
         }
-        if (this.draggingWheel) {
-            updateWheelFromMouse(mouseX, mouseY);
-        } else if (this.draggingValueBar) {
-            updateValueBarFromMouse(mouseY);
+        if (activeTab == SettingsTab.APPEARANCE) {
+            if (this.draggingWheel) {
+                updateWheelFromMouse(mouseX, mouseY);
+            } else if (this.draggingValueBar) {
+                updateValueBarFromMouse(mouseY);
+            }
         }
-        int contentX = this.panelX + 10;
-        int contentW = Math.min(LEFT_COL_WIDTH, this.panelW - 150);
 
-        // Soft outer white glow frame around the settings modal
+        // Frame and dark glass modal background
         graphics.fill(this.panelX - 2, this.panelY - 2, this.panelX + this.panelW + 2, this.panelY + this.panelH + 2, 0x18FFFFFF);
         graphics.fill(this.panelX - 1, this.panelY - 1, this.panelX + this.panelW + 1, this.panelY + this.panelH + 1, 0x55FFFFFF);
-        // Dark glass modal background
         graphics.fill(this.panelX, this.panelY, this.panelX + this.panelW, this.panelY + this.panelH, 0xEE10141C);
         graphics.outline(this.panelX, this.panelY, this.panelW, this.panelH, 0x99FFFFFF);
 
-        // Subtle vertical divider between Left Controls and Right Color Wheel panel
-        int dividerX = contentX + contentW + 6;
-        graphics.fill(this.panelX + 6, this.panelY + 19, dividerX - 3, this.panelY + this.panelH - 6, 0x331A2638);
-        graphics.outline(this.panelX + 6, this.panelY + 19, dividerX - this.panelX - 9, this.panelH - 25, 0x446A88AA);
-        graphics.fill(dividerX, this.panelY + 18, dividerX + 1, this.panelY + this.panelH - 8, 0x33FFFFFF);
-        graphics.fill(dividerX + 6, this.panelY + 19, this.panelX + this.panelW - 7, this.panelY + this.panelH - 6, 0x331A2638);
-        graphics.outline(dividerX + 6, this.panelY + 19, this.panelX + this.panelW - dividerX - 13, this.panelH - 25, 0x446A88AA);
-
-        // Header title & section labels
+        // Header Title
         graphics.centeredText(this.font, this.title, this.panelX + this.panelW / 2, this.panelY + 5, 0xFFFFFFFF);
-        graphics.text(this.font, "Website Link / Search:", contentX, this.urlRowY - 9, 0xFFD0D8E4, false);
-        graphics.text(this.font, "Spatial Audio:", contentX, this.audioRowY - 9, 0xFFD0D8E4, false);
-        graphics.text(this.font, "Rotation Step (Deg) & Block Grid Snap:", contentX, this.snapRowY - 9, 0xFFD0D8E4, false);
-        graphics.text(this.font, "Rot°:", contentX + 1, this.snapRowY + 4, 0xFFE2E8F0, false);
-        graphics.text(this.font, "Screen Border (Toggle, Opacity & Size):", contentX, this.borderRowSettingsY - 9, 0xFFD0D8E4, false);
-        graphics.text(this.font, "Per-Screen Custom Colors:", contentX, this.colorsStartY - 9, 0xFFD0D8E4, false);
 
-        // Row labels for Border, Highlight Glow, and Corner & Bar
-        graphics.text(
-            this.font,
-            this.activeColorTarget == ColorTarget.BORDER ? "> Border:" : "  Border:",
-            contentX + 2,
-            this.borderSwatchY + 4,
-            this.activeColorTarget == ColorTarget.BORDER ? 0xFFFFFFFF : 0xFFD8E0EC,
-            false
-        );
-        graphics.text(
-            this.font,
-            this.activeColorTarget == ColorTarget.HIGHLIGHT ? "> Glow:" : "  Glow:",
-            contentX + 2,
-            this.highlightSwatchY + 4,
-            this.activeColorTarget == ColorTarget.HIGHLIGHT ? 0xFFFFFFFF : 0xFFD8E0EC,
-            false
-        );
-        graphics.text(
-            this.font,
-            this.activeColorTarget == ColorTarget.CHROME ? "> Handles:" : "  Handles:",
-            contentX + 2,
-            this.chromeSwatchY + 4,
-            this.activeColorTarget == ColorTarget.CHROME ? 0xFFFFFFFF : 0xFFD8E0EC,
-            false
-        );
+        // Inner Card Container below tabs
+        int innerBoxY = this.panelY + 36;
+        int innerBoxH = (this.panelY + this.panelH - 24) - innerBoxY;
+        graphics.fill(this.panelX + 8, innerBoxY, this.panelX + this.panelW - 8, innerBoxY + innerBoxH, 0x22101824);
+        graphics.outline(this.panelX + 8, innerBoxY, this.panelW - 16, innerBoxH, 0x336A88AA);
 
-        // Live color swatches (highlighted when selected as active wheel target)
-        drawColorSwatch(
-            graphics, this.borderSwatchX, this.borderSwatchY, 16, 16,
-            this.targetScreen.borderColor, this.activeColorTarget == ColorTarget.BORDER
-        );
-        drawColorSwatch(
-            graphics, this.highlightSwatchX, this.highlightSwatchY, 16, 16,
-            this.targetScreen.highlightColor, this.activeColorTarget == ColorTarget.HIGHLIGHT
-        );
-        drawColorSwatch(
-            graphics, this.chromeSwatchX, this.chromeSwatchY, 16, 16,
-            this.targetScreen.chromeColor, this.activeColorTarget == ColorTarget.CHROME
-        );
+        int contentX = this.panelX + 12;
+        int innerW = this.panelW - 24;
 
-        // Right Column: Color Wheel Title, 2D HSV Wheel, Brightness Slider, and Active Color Preview
-        int rightColX = dividerX + 6;
-        graphics.text(this.font, "Color Wheel:", rightColX, this.panelY + 16, 0xFFD0D8E4, false);
-        graphics.text(
-            this.font,
-            this.activeColorTarget.displayName,
-            rightColX,
-            this.wheelCenterY - WHEEL_RADIUS - 11,
-            0xFFA8C8FF,
-            false
-        );
+        if (activeTab == SettingsTab.WEB) {
+            graphics.text(this.font, "Website Address / Search:", contentX, this.urlRowY - 9, 0xFFD0D8E4, false);
+            graphics.text(this.font, "Quick Shortcuts:", contentX, this.urlRowY + 13, 0xFFD0D8E4, false);
 
-        drawColorWheel(graphics, this.wheelCenterX, this.wheelCenterY, WHEEL_RADIUS, this.wheelValue);
-        drawValueSliderBar(graphics, this.valueBarX, this.valueBarY, VALUE_BAR_W, VALUE_BAR_H);
+            // Live Tab Broadcast Section Card
+            int cardY = this.urlRowY + 44;
+            int cardH = 58;
+            graphics.fill(contentX, cardY, contentX + innerW, cardY + cardH, 0x33101E2E);
+            graphics.outline(contentX, cardY, innerW, cardH, 0x4438E2FF);
 
-        // Preview bar beneath the color wheel showing current RGB & Hex
-        int previewY = this.wheelCenterY + WHEEL_RADIUS + 7;
-        int previewW = (this.valueBarX + VALUE_BAR_W) - (this.wheelCenterX - WHEEL_RADIUS);
-        int previewX = this.wheelCenterX - WHEEL_RADIUS;
-        int activeRgb = getColorForTarget(this.activeColorTarget) & 0x00FFFFFF;
-        graphics.fill(previewX - 1, previewY - 1, previewX + previewW + 1, previewY + 14, 0x55FFFFFF);
-        graphics.fill(previewX, previewY, previewX + previewW, previewY + 13, 0xFF000000 | activeRgb);
-        int textLum = (((activeRgb >>> 16) & 0xFF) * 299 + ((activeRgb >>> 8) & 0xFF) * 587 + (activeRgb & 0xFF) * 114) / 1000;
-        int previewTextCol = textLum > 140 ? 0xFF10141C : 0xFFFFFFFF;
-        graphics.centeredText(
-            this.font,
-            Component.literal(formatHex(activeRgb)),
-            previewX + previewW / 2,
-            previewY + 3,
-            previewTextCol
-        );
+            graphics.text(this.font, "§b📡 Live Tab Broadcast (Peer-to-Peer)", contentX + 6, cardY + 6, 0xFFFFFFFF, false);
+
+            String statusMsg;
+            if (this.targetScreen.isStreamBroadcasting) {
+                statusMsg = "§a● Currently broadcasting live tab to other players on LAN/Localhost";
+            } else if (this.targetScreen.isStreamViewer) {
+                statusMsg = "§e● Currently viewing live broadcast from §f" + this.targetScreen.getOwnerName();
+            } else {
+                statusMsg = "§7● Standalone browser mode (Default independent tab)";
+            }
+            graphics.text(this.font, statusMsg, contentX + 6, cardY + 18, 0xFFE2E8F0, false);
+            graphics.text(this.font, "§8Stream your view directly to all players with 100% sync and zero local browser lag.", contentX + 6, cardY + 44, 0xFF94A3B8, false);
+
+        } else if (activeTab == SettingsTab.APPEARANCE) {
+            int contentW = Math.min(LEFT_COL_WIDTH, this.panelW - 150);
+            int dividerX = contentX + contentW + 6;
+
+            // Subtle vertical divider between Left Controls and Right Color Wheel panel
+            graphics.fill(dividerX, innerBoxY + 4, dividerX + 1, innerBoxY + innerBoxH - 4, 0x33FFFFFF);
+
+            graphics.text(this.font, "Screen Border (Toggle, Opacity & Size):", contentX, this.borderRowSettingsY - 9, 0xFFD0D8E4, false);
+            graphics.text(this.font, "Per-Screen Custom Colors:", contentX, this.colorsStartY - 9, 0xFFD0D8E4, false);
+
+            graphics.text(
+                this.font,
+                this.activeColorTarget == ColorTarget.BORDER ? "> Border:" : "  Border:",
+                contentX + 2,
+                this.borderSwatchY + 4,
+                this.activeColorTarget == ColorTarget.BORDER ? 0xFFFFFFFF : 0xFFD8E0EC,
+                false
+            );
+            graphics.text(
+                this.font,
+                this.activeColorTarget == ColorTarget.HIGHLIGHT ? "> Glow:" : "  Glow:",
+                contentX + 2,
+                this.highlightSwatchY + 4,
+                this.activeColorTarget == ColorTarget.HIGHLIGHT ? 0xFFFFFFFF : 0xFFD8E0EC,
+                false
+            );
+            graphics.text(
+                this.font,
+                this.activeColorTarget == ColorTarget.CHROME ? "> Handles:" : "  Handles:",
+                contentX + 2,
+                this.chromeSwatchY + 4,
+                this.activeColorTarget == ColorTarget.CHROME ? 0xFFFFFFFF : 0xFFD8E0EC,
+                false
+            );
+
+            // Swatches
+            drawColorSwatch(graphics, this.borderSwatchX, this.borderSwatchY, 16, 16, this.targetScreen.borderColor, this.activeColorTarget == ColorTarget.BORDER);
+            drawColorSwatch(graphics, this.highlightSwatchX, this.highlightSwatchY, 16, 16, this.targetScreen.highlightColor, this.activeColorTarget == ColorTarget.HIGHLIGHT);
+            drawColorSwatch(graphics, this.chromeSwatchX, this.chromeSwatchY, 16, 16, this.targetScreen.chromeColor, this.activeColorTarget == ColorTarget.CHROME);
+
+            // Right Column Color Wheel
+            int rightColX = dividerX + 6;
+            graphics.text(this.font, this.activeColorTarget.displayName, rightColX, this.wheelCenterY - WHEEL_RADIUS - 10, 0xFFA8C8FF, false);
+
+            drawColorWheel(graphics, this.wheelCenterX, this.wheelCenterY, WHEEL_RADIUS, this.wheelValue);
+            drawValueSliderBar(graphics, this.valueBarX, this.valueBarY, VALUE_BAR_W, VALUE_BAR_H);
+
+            int previewY = this.wheelCenterY + WHEEL_RADIUS + 7;
+            int previewW = WHEEL_RADIUS * 2 + VALUE_BAR_W + 10;
+            int previewX = this.wheelCenterX - WHEEL_RADIUS;
+            int activeRgb = getColorForTarget(this.activeColorTarget) & 0x00FFFFFF;
+
+            graphics.fill(previewX - 1, previewY - 1, previewX + previewW + 1, previewY + 14, 0x88FFFFFF);
+            graphics.fill(previewX, previewY, previewX + previewW, previewY + 13, 0xFF000000 | activeRgb);
+            int textLum = (((activeRgb >>> 16) & 0xFF) * 299 + ((activeRgb >>> 8) & 0xFF) * 587 + (activeRgb & 0xFF) * 114) / 1000;
+            int previewTextCol = textLum > 140 ? 0xFF10141C : 0xFFFFFFFF;
+            graphics.centeredText(this.font, Component.literal("#" + formatHex(activeRgb)), previewX + previewW / 2, previewY + 3, previewTextCol);
+
+        } else if (activeTab == SettingsTab.CONTROLS) {
+            graphics.text(this.font, "Spatial 3D Audio Settings:", contentX, this.audioRowY - 9, 0xFFD0D8E4, false);
+            graphics.text(this.font, "§7Volume and distance attenuation are personal to you.", contentX, this.audioRowY + 19, 0xFF94A3B8, false);
+
+            int rotY = this.audioRowY + 34;
+            graphics.text(this.font, "Rotation Snapping Step:", contentX, rotY - 9, 0xFFD0D8E4, false);
+            graphics.text(this.font, "Rot°:", contentX + 2, rotY + 4, 0xFFE2E8F0, false);
+            graphics.text(this.font, "§7Step increment when holding Right-Click on top handle to rotate.", contentX, rotY + 19, 0xFF94A3B8, false);
+
+            int gridY = rotY + 34;
+            graphics.text(this.font, "Block Grid Alignment:", contentX, gridY - 9, 0xFFD0D8E4, false);
+            graphics.text(this.font, "§7Snaps screen position neatly to block grid subdivisions.", contentX, gridY + 19, 0xFF94A3B8, false);
+        }
     }
 
     private void drawColorWheel(GuiGraphicsExtractor graphics, int cx, int cy, int radius, float value) {
@@ -1134,7 +1181,6 @@ public class SpatialScreenSettingsScreen extends Screen {
         int outerSq = (radius + 2) * (radius + 2);
         int step = 2;
 
-        // Soft outer ring behind the wheel
         for (int dy = -radius - 2; dy <= radius + 2; dy += step) {
             for (int dx = -radius - 2; dx <= radius + 2; dx += step) {
                 int d2 = dx * dx + dy * dy;
@@ -1149,7 +1195,6 @@ public class SpatialScreenSettingsScreen extends Screen {
             }
         }
 
-        // Crosshair / ring cursor at current (hue, saturation)
         double angle = this.wheelHue * Math.PI * 2.0;
         double dist = this.wheelSaturation * radius;
         int selX = (int) Math.round(cx + Math.cos(angle) * dist);
@@ -1170,21 +1215,12 @@ public class SpatialScreenSettingsScreen extends Screen {
         }
         graphics.outline(x, y, w, h, 0xCCFFFFFF);
 
-        // Slider thumb indicator
         int knobY = y + Math.round((1.0f - this.wheelValue) * h);
         graphics.fill(x - 2, knobY - 2, x + w + 2, knobY + 2, 0xFF000000);
         graphics.fill(x - 1, knobY - 1, x + w + 1, knobY + 1, 0xFFFFFFFF);
     }
 
-    private static void drawColorSwatch(
-        GuiGraphicsExtractor graphics,
-        int x,
-        int y,
-        int w,
-        int h,
-        int rgb,
-        boolean selected
-    ) {
+    private static void drawColorSwatch(GuiGraphicsExtractor graphics, int x, int y, int w, int h, int rgb, boolean selected) {
         int argb = 0xFF000000 | (rgb & 0x00FFFFFF);
         if (selected) {
             graphics.fill(x - 2, y - 2, x + w + 2, y + h + 2, 0xAAFFFFFF);

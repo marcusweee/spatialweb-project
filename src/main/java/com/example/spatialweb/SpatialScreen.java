@@ -53,8 +53,8 @@ public class SpatialScreen {
     private float lastSentAudioGain = -1.0f;
     private float lastSentAudioPan = -99.0f;
     private float lastSentAudioCutoff = -1.0f;
-    private int lastBrowserWidth = -1;
-    private int lastBrowserHeight = -1;
+    public int lastBrowserWidth = -1;
+    public int lastBrowserHeight = -1;
     private long lastBrowserResizeAtMs = 0L;
     private int lastMouseX = Integer.MIN_VALUE;
     private int lastMouseY = Integer.MIN_VALUE;
@@ -295,13 +295,16 @@ public class SpatialScreen {
                 com.example.spatialweb.network.SpatialClientNetworking.sendNavigateUrl(this.id, normalized);
             }
             return;
-        } else if (this.isStreamViewer) {
+        }
+
+        boolean wasStreamViewer = this.isStreamViewer;
+        if (wasStreamViewer) {
             this.isStreamViewer = false;
             SpatialStreamManager.stopReceiving(this);
-            if (this.browser == null) {
-                initBrowser();
-            }
         }
+
+        this.currentUrl = normalized;
+        this.lastSyncedUrl = normalized;
 
         if (this.isStreamBroadcasting) {
             this.originalWebUrl = normalized;
@@ -312,14 +315,9 @@ public class SpatialScreen {
             return;
         }
 
-        if (isSamePageOrVideo(this.currentUrl, normalized)) {
-            this.currentUrl = normalized;
-            this.lastSyncedUrl = normalized;
-            return;
-        }
-        this.currentUrl = normalized;
-        this.lastSyncedUrl = normalized;
-        if (this.browser != null) {
+        if (this.browser == null) {
+            initBrowser();
+        } else {
             SpatialBrowserKeyBridge.loadUrl(this.browser, normalized);
             this.lastSentAudioGain = -1.0f;
         }

@@ -18,7 +18,8 @@ public class MCEFBrowserImplMixin {
             if ((Object) this instanceof MCEFBrowser browser) {
                 SpatialStreamManager.onBrowserFrame(browser, buffer, width, height);
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            System.err.println("[SpatialStream] Mixin capture error: " + t.getMessage());
         }
     }
 }

@@ -937,7 +937,7 @@ public class SpatialManager {
     public static void navigateUrlFromServer(java.util.UUID id, String url) {
         for (SpatialScreen s : SCREENS) {
             if (s.id.equals(id)) {
-                if (SpatialScreen.isSamePageOrVideo(s.currentUrl, url)) {
+                if (!s.isStreamViewer && SpatialScreen.isSamePageOrVideo(s.currentUrl, url)) {
                     s.currentUrl = url;
                     s.lastSyncedUrl = url;
                     return;
