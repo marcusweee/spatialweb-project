@@ -270,6 +270,8 @@ public class SpatialScreenSettingsScreen extends Screen {
         int innerW = this.panelW - 24;
         int startY = this.panelY + 40;
 
+        boolean isViewer = this.targetScreen.isStreamViewer;
+
         // 1. URL EditBox & Go button
         int goBtnW = 38;
         this.urlRowY = startY + 12;
@@ -282,46 +284,54 @@ public class SpatialScreenSettingsScreen extends Screen {
             Component.literal("Website URL")
         );
         this.urlBox.setMaxLength(2048);
-        this.urlBox.setValue(this.targetScreen.getCurrentUrl());
-        this.urlBox.moveCursorToEnd(false);
-        this.urlBox.setHighlightPos(0);
+        if (isViewer) {
+            this.urlBox.setValue("📡 Live Stream View-Only (Broadcaster: " + this.targetScreen.getOwnerName() + ")");
+            this.urlBox.setEditable(false);
+        } else {
+            this.urlBox.setValue(this.targetScreen.getCurrentUrl());
+            this.urlBox.moveCursorToEnd(false);
+            this.urlBox.setHighlightPos(0);
+        }
         this.addRenderableWidget(this.urlBox);
 
-        this.addRenderableWidget(
-            Button.builder(Component.literal("Go"), btn -> applyUrlAndClose())
-                .bounds(innerX + innerW - goBtnW, this.urlRowY, goBtnW, 16)
-                .build()
-        );
+        Button goBtn = Button.builder(Component.literal("Go"), btn -> applyUrlAndClose())
+            .bounds(innerX + innerW - goBtnW, this.urlRowY, goBtnW, 16)
+            .build();
+        if (isViewer) goBtn.active = false;
+        this.addRenderableWidget(goBtn);
 
         // 2. Navigation Shortcuts
         int navY = this.urlRowY + 34;
         int navGap = 3;
         int navCount = 5;
         int navW = (innerW - navGap * (navCount - 1)) / navCount;
-        this.addRenderableWidget(
-            Button.builder(Component.literal("< Back"), btn -> SpatialBrowserKeyBridge.goBack(this.targetScreen.browser))
-                .bounds(innerX, navY, navW, 16).build()
-        );
-        this.addRenderableWidget(
-            Button.builder(Component.literal("Forward >"), btn -> SpatialBrowserKeyBridge.goForward(this.targetScreen.browser))
-                .bounds(innerX + (navW + navGap), navY, navW, 16).build()
-        );
-        this.addRenderableWidget(
-            Button.builder(Component.literal("↻ Reload"), btn -> SpatialBrowserKeyBridge.reload(this.targetScreen.browser))
-                .bounds(innerX + (navW + navGap) * 2, navY, navW, 16).build()
-        );
-        this.addRenderableWidget(
-            Button.builder(Component.literal("Google"), btn -> {
-                this.urlBox.setValue("https://www.google.com");
-                this.targetScreen.loadUrl("https://www.google.com");
-            }).bounds(innerX + (navW + navGap) * 3, navY, navW, 16).build()
-        );
-        this.addRenderableWidget(
-            Button.builder(Component.literal("YouTube"), btn -> {
-                this.urlBox.setValue("https://www.youtube.com");
-                this.targetScreen.loadUrl("https://www.youtube.com");
-            }).bounds(innerX + (navW + navGap) * 4, navY, navW, 16).build()
-        );
+        Button backBtn = Button.builder(Component.literal("< Back"), btn -> SpatialBrowserKeyBridge.goBack(this.targetScreen.browser))
+            .bounds(innerX, navY, navW, 16).build();
+        Button fwdBtn = Button.builder(Component.literal("Forward >"), btn -> SpatialBrowserKeyBridge.goForward(this.targetScreen.browser))
+            .bounds(innerX + (navW + navGap), navY, navW, 16).build();
+        Button reloadBtn = Button.builder(Component.literal("↻ Reload"), btn -> SpatialBrowserKeyBridge.reload(this.targetScreen.browser))
+            .bounds(innerX + (navW + navGap) * 2, navY, navW, 16).build();
+        Button googleBtn = Button.builder(Component.literal("Google"), btn -> {
+            this.urlBox.setValue("https://www.google.com");
+            this.targetScreen.loadUrl("https://www.google.com");
+        }).bounds(innerX + (navW + navGap) * 3, navY, navW, 16).build();
+        Button ytBtn = Button.builder(Component.literal("YouTube"), btn -> {
+            this.urlBox.setValue("https://www.youtube.com");
+            this.targetScreen.loadUrl("https://www.youtube.com");
+        }).bounds(innerX + (navW + navGap) * 4, navY, navW, 16).build();
+
+        if (isViewer) {
+            backBtn.active = false;
+            fwdBtn.active = false;
+            reloadBtn.active = false;
+            googleBtn.active = false;
+            ytBtn.active = false;
+        }
+        this.addRenderableWidget(backBtn);
+        this.addRenderableWidget(fwdBtn);
+        this.addRenderableWidget(reloadBtn);
+        this.addRenderableWidget(googleBtn);
+        this.addRenderableWidget(ytBtn);
 
         // 3. Peer-to-Peer Stream Broadcast (Alpha)
         int cardY = this.urlRowY + 58;
