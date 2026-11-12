@@ -2,3 +2,5 @@
 build/
 bin/
 *.log
+libs/jcef-api-*.jar
+libs/jcefmaven-*.jar

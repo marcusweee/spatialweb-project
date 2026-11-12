@@ -16,7 +16,13 @@ public record SpatialScreenData(
     boolean isFollowing,
     UUID followingPlayerUuid,
     double followOffsetX, double followOffsetY, double followOffsetZ,
-    boolean isMinimized
+    boolean isMinimized,
+    boolean borderEnabled,
+    int borderColor,
+    float borderOpacity,
+    float borderThickness,
+    int highlightColor,
+    int chromeColor
 ) {
     public void write(FriendlyByteBuf buf) {
         buf.writeUUID(id);
@@ -42,6 +48,12 @@ public record SpatialScreenData(
         buf.writeDouble(followOffsetY);
         buf.writeDouble(followOffsetZ);
         buf.writeBoolean(isMinimized);
+        buf.writeBoolean(borderEnabled);
+        buf.writeInt(borderColor);
+        buf.writeFloat(borderOpacity);
+        buf.writeFloat(borderThickness);
+        buf.writeInt(highlightColor);
+        buf.writeInt(chromeColor);
     }
 
     public static SpatialScreenData read(FriendlyByteBuf buf) {
@@ -65,13 +77,21 @@ public record SpatialScreenData(
         double followOffsetY = buf.readDouble();
         double followOffsetZ = buf.readDouble();
         boolean isMinimized = buf.readBoolean();
+        boolean borderEnabled = buf.readBoolean();
+        int borderColor = buf.readInt();
+        float borderOpacity = buf.readFloat();
+        float borderThickness = buf.readFloat();
+        int highlightColor = buf.readInt();
+        int chromeColor = buf.readInt();
 
         return new SpatialScreenData(
             id, dimension, ownerUuid, ownerName, url,
             x, y, z, yaw, pitch, roll, width, height,
             isLocked, isFollowing, followingPlayerUuid,
             followOffsetX, followOffsetY, followOffsetZ,
-            isMinimized
+            isMinimized,
+            borderEnabled, borderColor, borderOpacity, borderThickness,
+            highlightColor, chromeColor
         );
     }
 }

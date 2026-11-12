@@ -415,6 +415,11 @@ public class SpatialScreen {
         String trimmed = rawInput.trim();
         if (trimmed.isEmpty()) return "https://www.google.com";
         String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
+        if (lower.equals("instagram.com") || lower.equals("www.instagram.com")
+            || lower.equals("http://instagram.com") || lower.equals("http://instagram.com/")
+            || lower.equals("https://instagram.com") || lower.equals("https://instagram.com/")) {
+            return "https://www.instagram.com/";
+        }
         if (lower.startsWith("spatialstream://") || lower.startsWith("http://") || lower.startsWith("https://")
             || lower.startsWith("file://") || lower.startsWith("about:")
             || lower.startsWith("data:")) {

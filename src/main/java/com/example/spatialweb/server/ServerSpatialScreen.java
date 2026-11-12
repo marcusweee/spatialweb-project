@@ -22,6 +22,12 @@ public class ServerSpatialScreen {
     public boolean isMediaPaused = false;
     public double lastMediaTime = 0.0;
     public long lastMediaActionMs = 0L;
+    public boolean borderEnabled = false;
+    public int borderColor = 0xFFFFFF;
+    public float borderOpacity = 0.92f;
+    public float borderThickness = 0.015f;
+    public int highlightColor = 0xFFFFFF;
+    public int chromeColor = 0xFFFFFF;
 
     public ServerSpatialScreen(
         UUID id,
@@ -62,7 +68,9 @@ public class ServerSpatialScreen {
             x, y, z, yaw, pitch, roll, width, height,
             isLocked, isFollowing, followingPlayerUuid,
             followOffsetX, followOffsetY, followOffsetZ,
-            isMinimized
+            isMinimized,
+            borderEnabled, borderColor, borderOpacity, borderThickness,
+            highlightColor, chromeColor
         );
     }
 
@@ -92,6 +100,12 @@ public class ServerSpatialScreen {
         json.addProperty("isMinimized", isMinimized);
         json.addProperty("isMediaPaused", isMediaPaused);
         json.addProperty("lastMediaTime", lastMediaTime);
+        json.addProperty("borderEnabled", borderEnabled);
+        json.addProperty("borderColor", borderColor);
+        json.addProperty("borderOpacity", borderOpacity);
+        json.addProperty("borderThickness", borderThickness);
+        json.addProperty("highlightColor", highlightColor);
+        json.addProperty("chromeColor", chromeColor);
         return json;
     }
 
@@ -129,6 +143,12 @@ public class ServerSpatialScreen {
             if (json.has("isMinimized")) screen.isMinimized = json.get("isMinimized").getAsBoolean();
             if (json.has("isMediaPaused")) screen.isMediaPaused = json.get("isMediaPaused").getAsBoolean();
             if (json.has("lastMediaTime")) screen.lastMediaTime = json.get("lastMediaTime").getAsDouble();
+            if (json.has("borderEnabled")) screen.borderEnabled = json.get("borderEnabled").getAsBoolean();
+            if (json.has("borderColor")) screen.borderColor = json.get("borderColor").getAsInt();
+            if (json.has("borderOpacity")) screen.borderOpacity = json.get("borderOpacity").getAsFloat();
+            if (json.has("borderThickness")) screen.borderThickness = json.get("borderThickness").getAsFloat();
+            if (json.has("highlightColor")) screen.highlightColor = json.get("highlightColor").getAsInt();
+            if (json.has("chromeColor")) screen.chromeColor = json.get("chromeColor").getAsInt();
 
             return screen;
         } catch (Throwable t) {

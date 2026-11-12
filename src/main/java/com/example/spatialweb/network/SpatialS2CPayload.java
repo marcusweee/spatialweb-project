@@ -28,7 +28,8 @@ public record SpatialS2CPayload(
         NAVIGATE_URL,
         SCREEN_DELETED,
         ACTION_MESSAGE,
-        SYNC_MEDIA
+        SYNC_MEDIA,
+        UPDATE_CUSTOMIZATION
     }
 
     public static final Type<SpatialS2CPayload> TYPE = new Type<>(

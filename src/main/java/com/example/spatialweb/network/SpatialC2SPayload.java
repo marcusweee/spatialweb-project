@@ -28,7 +28,8 @@ public record SpatialC2SPayload(
         DELETE,
         DELETE_ALL,
         REQUEST_SYNC,
-        SYNC_MEDIA
+        SYNC_MEDIA,
+        UPDATE_CUSTOMIZATION
     }
 
     public static final Type<SpatialC2SPayload> TYPE = new Type<>(

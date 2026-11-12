@@ -114,7 +114,7 @@ public class SpatialScreenSettingsScreen extends Screen {
     }
 
     public boolean isAudioOnly() {
-        return this.targetScreen != null && (this.targetScreen.isLocked || !this.targetScreen.canLocalPlayerModify());
+        return this.targetScreen != null && !this.targetScreen.canLocalPlayerModify();
     }
 
     @Override
@@ -160,6 +160,7 @@ public class SpatialScreenSettingsScreen extends Screen {
             @Override
             protected void applyValue() {
                 targetScreen.screenVolume = (float) this.value;
+                SpatialManager.setLocalScreenAudio(targetScreen.getId(), targetScreen.screenVolume, targetScreen.audioMaxDistance);
                 targetScreen.forceSpatialAudioSync();
             }
         });
@@ -183,6 +184,7 @@ public class SpatialScreenSettingsScreen extends Screen {
             @Override
             protected void applyValue() {
                 targetScreen.audioMaxDistance = (float) (4.0 + this.value * 44.0);
+                SpatialManager.setLocalScreenAudio(targetScreen.getId(), targetScreen.screenVolume, targetScreen.audioMaxDistance);
                 targetScreen.forceSpatialAudioSync();
             }
         });
@@ -374,6 +376,7 @@ public class SpatialScreenSettingsScreen extends Screen {
         this.borderToggleBtn = Button.builder(getBorderToggleLabel(), btn -> {
             this.targetScreen.borderEnabled = !this.targetScreen.borderEnabled;
             btn.setMessage(getBorderToggleLabel());
+            syncCustomizationToServer();
         }).bounds(contentX, this.borderRowSettingsY, toggleW, 16).build();
         this.addRenderableWidget(this.borderToggleBtn);
 
@@ -394,6 +397,7 @@ public class SpatialScreenSettingsScreen extends Screen {
             @Override
             protected void applyValue() {
                 targetScreen.borderOpacity = (float) this.value;
+                syncCustomizationToServerThrottled();
             }
         });
 
@@ -420,6 +424,7 @@ public class SpatialScreenSettingsScreen extends Screen {
             @Override
             protected void applyValue() {
                 targetScreen.borderThickness = (float) (MIN_BORDER_THICK + this.value * (MAX_BORDER_THICK - MIN_BORDER_THICK));
+                syncCustomizationToServerThrottled();
             }
         });
 
@@ -549,6 +554,7 @@ public class SpatialScreenSettingsScreen extends Screen {
             @Override
             protected void applyValue() {
                 targetScreen.screenVolume = (float) this.value;
+                SpatialManager.setLocalScreenAudio(targetScreen.getId(), targetScreen.screenVolume, targetScreen.audioMaxDistance);
                 targetScreen.forceSpatialAudioSync();
             }
         });
@@ -571,6 +577,7 @@ public class SpatialScreenSettingsScreen extends Screen {
             @Override
             protected void applyValue() {
                 targetScreen.audioMaxDistance = (float) (4.0 + this.value * 44.0);
+                SpatialManager.setLocalScreenAudio(targetScreen.getId(), targetScreen.screenVolume, targetScreen.audioMaxDistance);
                 targetScreen.forceSpatialAudioSync();
             }
         });
@@ -821,6 +828,26 @@ public class SpatialScreenSettingsScreen extends Screen {
         }
         if (syncWheel) {
             syncWheelFromTarget(target);
+        }
+        syncCustomizationToServerThrottled();
+    }
+
+    private long lastCustomizationSendMs = 0L;
+
+    private void syncCustomizationToServer() {
+        if (this.targetScreen != null && this.targetScreen.canLocalPlayerModify()) {
+            SpatialSessionManager.markDirty();
+            if (com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable()) {
+                com.example.spatialweb.network.SpatialClientNetworking.sendUpdateCustomization(this.targetScreen);
+            }
+        }
+    }
+
+    private void syncCustomizationToServerThrottled() {
+        long now = System.currentTimeMillis();
+        if (now - lastCustomizationSendMs >= 60L) {
+            lastCustomizationSendMs = now;
+            syncCustomizationToServer();
         }
     }
 
@@ -1259,6 +1286,7 @@ public class SpatialScreenSettingsScreen extends Screen {
         SpatialSessionManager.markDirty();
         if (this.targetScreen != null && !isAudioOnly() && this.targetScreen.canLocalPlayerModify()) {
             com.example.spatialweb.network.SpatialClientNetworking.sendUpdateTransform(this.targetScreen);
+            com.example.spatialweb.network.SpatialClientNetworking.sendUpdateCustomization(this.targetScreen);
         }
     }
 }

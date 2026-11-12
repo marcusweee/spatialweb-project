@@ -15,6 +15,7 @@ import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 
 @Environment(EnvType.CLIENT)
 public class SpatialManager {
@@ -22,6 +23,73 @@ public class SpatialManager {
     public static SpatialScreen.RayHit currentHit = null;
     public static SpatialScreen activeManipulatedScreen = null;
     public static SpatialScreen keyboardFocusedScreen = null;
+
+    // Client-side personal audio settings (independent per player, not synced over multiplayer network)
+    private static final java.util.Map<UUID, Float> LOCAL_SCREEN_VOLUMES = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Map<UUID, Float> LOCAL_SCREEN_DISTANCES = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.io.File CLIENT_AUDIO_PREFS_FILE = new java.io.File(
+        net.fabricmc.loader.api.FabricLoader.getInstance().getConfigDir().toFile(),
+        "spatialweb/client_audio_prefs.json"
+    );
+    private static boolean audioPrefsLoaded = false;
+
+    private static synchronized void ensureAudioPrefsLoaded() {
+        if (audioPrefsLoaded) return;
+        audioPrefsLoaded = true;
+        try {
+            if (CLIENT_AUDIO_PREFS_FILE.isFile()) {
+                com.google.gson.JsonObject root = com.google.gson.JsonParser.parseReader(new java.io.FileReader(CLIENT_AUDIO_PREFS_FILE)).getAsJsonObject();
+                if (root.has("volumes")) {
+                    com.google.gson.JsonObject vols = root.getAsJsonObject("volumes");
+                    for (String key : vols.keySet()) {
+                        LOCAL_SCREEN_VOLUMES.put(UUID.fromString(key), vols.get(key).getAsFloat());
+                    }
+                }
+                if (root.has("distances")) {
+                    com.google.gson.JsonObject dists = root.getAsJsonObject("distances");
+                    for (String key : dists.keySet()) {
+                        LOCAL_SCREEN_DISTANCES.put(UUID.fromString(key), dists.get(key).getAsFloat());
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    public static synchronized void setLocalScreenAudio(UUID id, float volume, float maxDist) {
+        if (id == null) return;
+        ensureAudioPrefsLoaded();
+        LOCAL_SCREEN_VOLUMES.put(id, volume);
+        LOCAL_SCREEN_DISTANCES.put(id, maxDist);
+        try {
+            CLIENT_AUDIO_PREFS_FILE.getParentFile().mkdirs();
+            com.google.gson.JsonObject root = new com.google.gson.JsonObject();
+            com.google.gson.JsonObject vols = new com.google.gson.JsonObject();
+            for (var entry : LOCAL_SCREEN_VOLUMES.entrySet()) {
+                vols.addProperty(entry.getKey().toString(), entry.getValue());
+            }
+            root.add("volumes", vols);
+            com.google.gson.JsonObject dists = new com.google.gson.JsonObject();
+            for (var entry : LOCAL_SCREEN_DISTANCES.entrySet()) {
+                dists.addProperty(entry.getKey().toString(), entry.getValue());
+            }
+            root.add("distances", dists);
+            try (java.io.FileWriter writer = new java.io.FileWriter(CLIENT_AUDIO_PREFS_FILE)) {
+                new com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(root, writer);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    public static Float getLocalScreenVolume(UUID id) {
+        if (id == null) return null;
+        ensureAudioPrefsLoaded();
+        return LOCAL_SCREEN_VOLUMES.get(id);
+    }
+
+    public static Float getLocalScreenDistance(UUID id) {
+        if (id == null) return null;
+        ensureAudioPrefsLoaded();
+        return LOCAL_SCREEN_DISTANCES.get(id);
+    }
 
     public static final long ROTATION_HOLD_DURATION_MS = 450L;
     private static long rightClickHoldStart = 0;
@@ -811,6 +879,12 @@ public class SpatialManager {
                 existing.ownerUuid = data.ownerUuid();
                 existing.ownerName = data.ownerName();
                 existing.isLocked = data.isLocked();
+                existing.borderEnabled = data.borderEnabled();
+                existing.borderColor = data.borderColor();
+                existing.borderOpacity = data.borderOpacity();
+                existing.borderThickness = data.borderThickness();
+                existing.highlightColor = data.highlightColor();
+                existing.chromeColor = data.chromeColor();
                 if (existing != activeManipulatedScreen) {
                     existing.position = new Vec3(data.x(), data.y(), data.z());
                     existing.yawDeg = data.yaw();
@@ -851,6 +925,18 @@ public class SpatialManager {
                 s.followingPlayerUuid = data.followingPlayerUuid();
                 s.followOffset = new Vec3(data.followOffsetX(), data.followOffsetY(), data.followOffsetZ());
                 s.isMinimized = data.isMinimized();
+                s.borderEnabled = data.borderEnabled();
+                s.borderColor = data.borderColor();
+                s.borderOpacity = data.borderOpacity();
+                s.borderThickness = data.borderThickness();
+                s.highlightColor = data.highlightColor();
+                s.chromeColor = data.chromeColor();
+
+                Float customVol = getLocalScreenVolume(s.id);
+                if (customVol != null) s.screenVolume = customVol;
+                Float customDist = getLocalScreenDistance(s.id);
+                if (customDist != null) s.audioMaxDistance = customDist;
+
                 SCREENS.add(s);
             }
         }
@@ -879,8 +965,35 @@ public class SpatialManager {
         s.followingPlayerUuid = data.followingPlayerUuid();
         s.followOffset = new Vec3(data.followOffsetX(), data.followOffsetY(), data.followOffsetZ());
         s.isMinimized = data.isMinimized();
+        s.borderEnabled = data.borderEnabled();
+        s.borderColor = data.borderColor();
+        s.borderOpacity = data.borderOpacity();
+        s.borderThickness = data.borderThickness();
+        s.highlightColor = data.highlightColor();
+        s.chromeColor = data.chromeColor();
+
+        Float customVol = getLocalScreenVolume(s.id);
+        if (customVol != null) s.screenVolume = customVol;
+        Float customDist = getLocalScreenDistance(s.id);
+        if (customDist != null) s.audioMaxDistance = customDist;
+
         SCREENS.add(s);
         System.out.println("[SpatialWeb] Added screen " + s.id + " spawned by " + s.getOwnerName() + " (dim=" + dim + ")");
+    }
+
+    public static void updateScreenCustomizationFromServer(com.example.spatialweb.network.SpatialScreenData data) {
+        if (data == null) return;
+        for (SpatialScreen s : SCREENS) {
+            if (s.id.equals(data.id())) {
+                s.borderEnabled = data.borderEnabled();
+                s.borderColor = data.borderColor();
+                s.borderOpacity = data.borderOpacity();
+                s.borderThickness = data.borderThickness();
+                s.highlightColor = data.highlightColor();
+                s.chromeColor = data.chromeColor();
+                return;
+            }
+        }
     }
 
     public static void updateScreenTransformFromServer(com.example.spatialweb.network.SpatialScreenData data) {

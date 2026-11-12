@@ -135,17 +135,50 @@ public class SpatialServerManager {
         switch (payload.action()) {
             case CREATE -> {
                 UUID screenId = payload.screenId() != null ? payload.screenId() : UUID.randomUUID();
+                String rawData = payload.strData() != null ? payload.strData() : "";
+                String url = rawData;
+                boolean borderEnabled = false;
+                int borderColor = 0xFFFFFF;
+                float borderOpacity = 0.92f;
+                float borderThickness = 0.015f;
+                int highlightColor = 0xFFFFFF;
+                int chromeColor = 0xFFFFFF;
+
+                if (rawData.contains("|CUSTOM:")) {
+                    int idx = rawData.indexOf("|CUSTOM:");
+                    url = rawData.substring(0, idx);
+                    String customStr = rawData.substring(idx + 8);
+                    String[] parts = customStr.split(";");
+                    if (parts.length >= 6) {
+                        try {
+                            borderEnabled = Boolean.parseBoolean(parts[0]);
+                            borderColor = Integer.parseInt(parts[1]);
+                            borderOpacity = Float.parseFloat(parts[2]);
+                            borderThickness = Float.parseFloat(parts[3]);
+                            highlightColor = Integer.parseInt(parts[4]);
+                            chromeColor = Integer.parseInt(parts[5]);
+                        } catch (Throwable ignored) {}
+                    }
+                }
+
                 ServerSpatialScreen screen = new ServerSpatialScreen(
                     screenId,
                     dim,
                     player.getUUID(),
                     player.getName().getString(),
-                    payload.strData(),
+                    url,
                     payload.x(), payload.y(), payload.z(),
                     payload.yaw(), payload.pitch(), payload.roll(),
                     payload.width(), payload.height(),
                     payload.flag()
                 );
+                screen.borderEnabled = borderEnabled;
+                screen.borderColor = borderColor;
+                screen.borderOpacity = borderOpacity;
+                screen.borderThickness = borderThickness;
+                screen.highlightColor = highlightColor;
+                screen.chromeColor = chromeColor;
+
                 SCREENS.put(screen.id, screen);
                 saveScreensThrottled(server);
 
@@ -378,6 +411,39 @@ public class SpatialServerManager {
                     null
                 );
                 broadcastToDimension(server, dim, s2c, player);
+            }
+            case UPDATE_CUSTOMIZATION -> {
+                if (payload.screenId() == null) return;
+                ServerSpatialScreen screen = SCREENS.get(payload.screenId());
+                if (screen == null) return;
+                if (screen.isLocked && !isOwnerOrOp(player, screen.ownerUuid)) {
+                    sendActionMessage(player, "§c[SpatialWeb] Screen is locked by " + screen.ownerName);
+                    return;
+                }
+
+                String customStr = payload.strData() != null ? payload.strData() : "";
+                String[] parts = customStr.split(";");
+                if (parts.length >= 6) {
+                    try {
+                        screen.borderEnabled = Boolean.parseBoolean(parts[0]);
+                        screen.borderColor = Integer.parseInt(parts[1]);
+                        screen.borderOpacity = Float.parseFloat(parts[2]);
+                        screen.borderThickness = Float.parseFloat(parts[3]);
+                        screen.highlightColor = Integer.parseInt(parts[4]);
+                        screen.chromeColor = Integer.parseInt(parts[5]);
+                    } catch (Throwable ignored) {}
+                }
+
+                SpatialS2CPayload s2c = new SpatialS2CPayload(
+                    SpatialS2CPayload.Action.UPDATE_CUSTOMIZATION,
+                    false,
+                    "",
+                    screen.id,
+                    screen.toData(),
+                    null
+                );
+                broadcastToDimension(server, dim, s2c, player);
+                saveScreensThrottled(server);
             }
         }
     }

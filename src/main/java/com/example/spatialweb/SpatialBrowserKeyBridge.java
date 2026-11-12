@@ -24,7 +24,7 @@ import java.util.regex.Pattern;
 
 public final class SpatialBrowserKeyBridge {
     public static final String CHROME_USER_AGENT =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
 
     private static final Component DUMMY_COMPONENT = new Component() {};
     private static final Unsafe UNSAFE;
@@ -107,6 +107,11 @@ public final class SpatialBrowserKeyBridge {
 
           try {
             Object.defineProperty(navigator, 'webdriver', { get: () => false, configurable: true });
+          } catch (e) {}
+          try {
+            if (!navigator.languages || navigator.languages.length === 0) {
+              Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'], configurable: true });
+            }
           } catch (e) {}
           try {
             if (!window.chrome) {
@@ -705,6 +710,10 @@ public final class SpatialBrowserKeyBridge {
                         String processType = args[0] instanceof String s ? s : "";
                         Object cmdLine = args[1];
                         if (cmdLine != null) {
+                            File cacheProfileDir = new File("config/mcef-modern/cache/profile");
+                            cacheProfileDir.mkdirs();
+                            appendSwitchWithValue(cmdLine, "user-data-dir", cacheProfileDir.getAbsolutePath());
+                            appendSwitchWithValue(cmdLine, "disk-cache-dir", cacheProfileDir.getAbsolutePath());
                             appendSwitchWithValue(cmdLine, "autoplay-policy", "no-user-gesture-required");
                             appendSwitchWithValue(cmdLine, "disable-features", "EncryptedMediaHdcpPolicyCheck,PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies,MediaFoundationD3D11VideoCapture");
                             appendSwitchWithValue(cmdLine, "enable-features", "PlatformHEVCDecoderSupport,AudioServiceOutOfProcess,WidevineCdm");
@@ -755,6 +764,30 @@ public final class SpatialBrowserKeyBridge {
 
     private static void patchCefAppSettingsAndArgs(ClassLoader cl, Class<?> cefAppClass) {
         try {
+            // 1. Patch CefAppBuilder.DEFAULT_CEF_SETTINGS and strip --disable-web-security from DEFAULT_JCEF_ARGS
+            try {
+                Class<?> builderClass = Class.forName("me.friwi.jcefmaven.CefAppBuilder", false, cl);
+                Field defSettingsField = builderClass.getField("DEFAULT_CEF_SETTINGS");
+                Object defSettings = defSettingsField.get(null);
+                if (defSettings != null) {
+                    Class<?> sc = defSettings.getClass();
+                    File profileDir = new File("config/mcef-modern/cache/profile");
+                    profileDir.mkdirs();
+                    File rootDir = new File("config/mcef-modern/cache");
+                    rootDir.mkdirs();
+                    setFieldIfPresent(sc, defSettings, "cache_path", profileDir.getAbsolutePath());
+                    setFieldIfPresent(sc, defSettings, "root_cache_path", rootDir.getAbsolutePath());
+                    setFieldIfPresent(sc, defSettings, "persist_session_cookies", Boolean.TRUE);
+                    setFieldIfPresent(sc, defSettings, "user_agent", CHROME_USER_AGENT);
+                    setFieldIfPresent(sc, defSettings, "user_agent_product", "");
+                }
+                Field defArgsField = builderClass.getField("DEFAULT_JCEF_ARGS");
+                Object defArgs = defArgsField.get(null);
+                if (defArgs instanceof List<?> list) {
+                    list.removeIf(arg -> arg != null && arg.toString().contains("disable-web-security"));
+                }
+            } catch (Throwable ignored) {}
+
             Field selfField = cefAppClass.getDeclaredField("self");
             selfField.setAccessible(true);
             Object cefAppInstance = selfField.get(null);
@@ -781,25 +814,21 @@ public final class SpatialBrowserKeyBridge {
             }
             argsField.set(cefAppInstance, argList.toArray(new String[0]));
 
-            // Patch CefSettings on CefApp so user_agent_product ("MCEF-Modern/0") is replaced with empty string
+            // Patch CefSettings on CefApp so user_agent_product ("MCEF-Modern/0") is replaced with empty string and cache_path is set
             Field settingsField = cefAppClass.getDeclaredField("settings_");
             settingsField.setAccessible(true);
             Object settings = settingsField.get(cefAppInstance);
             if (settings != null) {
                 Class<?> settingsClass = settings.getClass();
+                File profileDir = new File("config/mcef-modern/cache/profile");
+                profileDir.mkdirs();
+                File rootDir = new File("config/mcef-modern/cache");
+                rootDir.mkdirs();
+                setFieldIfPresent(settingsClass, settings, "cache_path", profileDir.getAbsolutePath());
+                setFieldIfPresent(settingsClass, settings, "root_cache_path", rootDir.getAbsolutePath());
                 setFieldIfPresent(settingsClass, settings, "user_agent", CHROME_USER_AGENT);
                 setFieldIfPresent(settingsClass, settings, "user_agent_product", "");
                 setFieldIfPresent(settingsClass, settings, "persist_session_cookies", Boolean.TRUE);
-
-                Field rootCacheField = settingsClass.getField("root_cache_path");
-                Object rootCache = rootCacheField.get(settings);
-                if (rootCache instanceof String rc && !rc.isBlank()) {
-                    Field cacheField = settingsClass.getField("cache_path");
-                    Object curCache = cacheField.get(settings);
-                    if (curCache == null || (curCache instanceof String s && s.isBlank())) {
-                        cacheField.set(settings, rc);
-                    }
-                }
             }
         } catch (Throwable ignored) {
         }
@@ -868,6 +897,8 @@ public final class SpatialBrowserKeyBridge {
                                 mc.execute(() -> SpatialManager.onBrowserMediaState(cefBrowser, data));
                             }
                             return Boolean.TRUE;
+                        } else if (msg != null && (msg.contains("instagram") || msg.contains("Instagram") || msg.contains("error") || msg.contains("Error") || msg.contains("SecurityError") || msg.contains("Failed"))) {
+                            System.out.println("[SpatialWeb Browser Console] " + msg);
                         }
                         return Boolean.FALSE;
                     } else if ("onAddressChange".equals(name) && args != null && args.length >= 3) {
@@ -961,6 +992,8 @@ public final class SpatialBrowserKeyBridge {
                             } catch (Throwable ignored) {
                             }
                         }
+                    } else if ("onLoadError".equals(name) && args != null && args.length >= 5) {
+                        System.err.println("[SpatialWeb Browser LoadError] url=" + args[4] + " code=" + args[2] + " text=" + args[3]);
                     }
                     return null;
                 }

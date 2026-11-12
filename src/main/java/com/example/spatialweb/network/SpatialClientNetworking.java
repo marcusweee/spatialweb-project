@@ -112,6 +112,11 @@ public class SpatialClientNetworking {
                     SpatialManager.syncMediaFromServer(payload.targetScreenId(), payload.message());
                 }
             }
+            case UPDATE_CUSTOMIZATION -> {
+                if (payload.screenData() != null) {
+                    SpatialManager.updateScreenCustomizationFromServer(payload.screenData());
+                }
+            }
         }
     }
 
@@ -120,10 +125,18 @@ public class SpatialClientNetworking {
             return;
         }
         serverAvailable = true;
+        String createData = screen.currentUrl + "|CUSTOM:"
+            + screen.borderEnabled + ";"
+            + screen.borderColor + ";"
+            + screen.borderOpacity + ";"
+            + screen.borderThickness + ";"
+            + screen.highlightColor + ";"
+            + screen.chromeColor;
+
         SpatialC2SPayload payload = new SpatialC2SPayload(
             SpatialC2SPayload.Action.CREATE,
             screen.id,
-            screen.currentUrl,
+            createData,
             screen.position.x, screen.position.y, screen.position.z,
             screen.yawDeg, screen.pitchDeg, screen.rollDeg,
             screen.width, screen.height,
@@ -132,6 +145,29 @@ public class SpatialClientNetworking {
         );
         ClientPlayNetworking.send(payload);
         System.out.println("[SpatialWeb Client] Sent CREATE screen packet: " + screen.id);
+    }
+
+    public static void sendUpdateCustomization(SpatialScreen screen) {
+        if (!ClientPlayNetworking.canSend(SpatialC2SPayload.TYPE)) return;
+        serverAvailable = true;
+        String customData = screen.borderEnabled + ";"
+            + screen.borderColor + ";"
+            + screen.borderOpacity + ";"
+            + screen.borderThickness + ";"
+            + screen.highlightColor + ";"
+            + screen.chromeColor;
+
+        SpatialC2SPayload payload = new SpatialC2SPayload(
+            SpatialC2SPayload.Action.UPDATE_CUSTOMIZATION,
+            screen.id,
+            customData,
+            0, 0, 0,
+            0, 0, 0,
+            0, 0,
+            false,
+            0, 0, 0
+        );
+        ClientPlayNetworking.send(payload);
     }
 
     public static void sendUpdateTransform(SpatialScreen screen) {
