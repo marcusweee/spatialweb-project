@@ -68,17 +68,35 @@ public class SpatialManager {
             "https://www.google.com"
         );
         SCREENS.add(screen);
-        SpatialSessionManager.markDirty();
+        if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
+            com.example.spatialweb.network.SpatialNetworking.sendCreateScreen(screen);
+        } else {
+            SpatialSessionManager.markDirty();
+        }
         System.out.println("[SpatialWeb] Spawned screen #" + SCREENS.size() + " at " + spawnPos);
     }
 
     public static void deleteLookedAtScreen() {
         if (currentHit != null) {
             SpatialScreen target = currentHit.screen();
+            Minecraft client = Minecraft.getInstance();
+            if (!target.canLocalPlayerDelete()) {
+                if (client != null && client.player != null) {
+                    client.player.playSound(net.minecraft.sounds.SoundEvents.CHEST_LOCKED, 1.0f, 1.0f);
+                    client.player.sendOverlayMessage(
+                        net.minecraft.network.chat.Component.literal("§c[SpatialWeb] §fOnly §e" + target.getOwnerName() + "§f or an OP can delete this screen!")
+                    );
+                }
+                return;
+            }
+
             if (keyboardFocusedScreen == target) unfocusKeyboard();
             if (activeManipulatedScreen == target) {
                 target.endManipulation();
                 activeManipulatedScreen = null;
+            }
+            if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
+                com.example.spatialweb.network.SpatialNetworking.sendDeleteScreen(target.getId());
             }
             target.beginClose();
             currentHit = null;
@@ -93,9 +111,14 @@ public class SpatialManager {
             activeManipulatedScreen.endManipulation();
             activeManipulatedScreen = null;
         }
+
+        if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
+            com.example.spatialweb.network.SpatialNetworking.sendDeleteAllScreens();
+        }
+
         int count = 0;
         for (SpatialScreen screen : SCREENS) {
-            if (!screen.isClosing) {
+            if (!screen.isClosing && screen.canLocalPlayerDelete()) {
                 screen.beginClose();
                 count++;
             }
@@ -169,12 +192,23 @@ public class SpatialManager {
                 if (currentDim != null) {
                     screen.dimension = currentDim;
                 }
-                screen.updateFollow(client.player.position(), frameDt);
+                Vec3 targetPos = null;
+                if (screen.followingPlayerUuid != null && client.level != null) {
+                    var followed = client.level.getPlayerByUUID(screen.followingPlayerUuid);
+                    if (followed != null) {
+                        targetPos = followed.position();
+                    }
+                }
+                if (targetPos == null) {
+                    targetPos = client.player.position();
+                }
+                screen.updateFollow(targetPos, frameDt);
             }
         }
 
         if (activeManipulatedScreen != null) {
             activeManipulatedScreen.updateDragAndResize(eye, look);
+            com.example.spatialweb.network.SpatialNetworking.sendThrottledUpdateTransform(activeManipulatedScreen);
         }
 
         SpatialScreen.RayHit closest = null;
@@ -191,6 +225,25 @@ public class SpatialManager {
         if (currentHit != null && currentHit.zone() == SpatialScreen.HitZone.WEB) {
             SpatialScreen s = currentHit.screen();
             s.moveMouseIfChanged(s.toBrowserX(currentHit.u()), s.toBrowserY(currentHit.v()));
+        } else if (currentHit != null && client.player != null) {
+            SpatialScreen s = currentHit.screen();
+            if (currentHit.zone() == SpatialScreen.HitZone.LOCK_BUTTON) {
+                boolean canLock = s.canLocalPlayerLock();
+                String actionTip = canLock ? (s.isLocked ? " §7(Click to unlock)" : " §7(Click to lock)") : " §c(No permission)";
+                client.player.sendOverlayMessage(
+                    net.minecraft.network.chat.Component.literal(
+                        s.isLocked
+                            ? "§6[SpatialWeb] §f🔒 Locked by §e" + s.getOwnerName() + actionTip
+                            : "§a[SpatialWeb] §f🔓 Unlocked §7(Spawned by §e" + s.getOwnerName() + "§7)" + actionTip
+                    )
+                );
+            } else if (currentHit.zone() == SpatialScreen.HitZone.TOP_BAR) {
+                client.player.sendOverlayMessage(
+                    net.minecraft.network.chat.Component.literal(
+                        "§b[SpatialWeb] §fScreen by §e" + s.getOwnerName() + "§f • " + (s.isLocked ? "§6🔒 Locked" : "§a🔓 Unlocked")
+                    )
+                );
+            }
         }
 
         for (int i = SCREENS.size() - 1; i >= 0; i--) {
@@ -252,6 +305,9 @@ public class SpatialManager {
         int button = buttonInfo.button();
         if (action == InputConstants.RELEASE) {
             if (button == InputConstants.MOUSE_BUTTON_LEFT && activeManipulatedScreen != null) {
+                if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
+                    com.example.spatialweb.network.SpatialNetworking.sendUpdateTransform(activeManipulatedScreen);
+                }
                 activeManipulatedScreen.endManipulation();
                 activeManipulatedScreen = null;
                 return true;
@@ -273,14 +329,59 @@ public class SpatialManager {
 
         if (action == InputConstants.PRESS) {
             if (button == InputConstants.MOUSE_BUTTON_LEFT) {
-                if (zone == SpatialScreen.HitZone.MINIMIZE_BAR) {
+                if (zone == SpatialScreen.HitZone.LOCK_BUTTON) {
                     unfocusKeyboard(true);
+                    Minecraft client = Minecraft.getInstance();
+                    if (!screen.canLocalPlayerLock()) {
+                        if (client.player != null) {
+                            client.player.playSound(net.minecraft.sounds.SoundEvents.CHEST_LOCKED, 1.0f, 1.0f);
+                            client.player.sendOverlayMessage(
+                                net.minecraft.network.chat.Component.literal("§c[SpatialWeb] §fOnly §e" + screen.getOwnerName() + "§f or an OP can lock/unlock this screen!")
+                            );
+                        }
+                        return true;
+                    }
+                    screen.toggleLock();
+                    if (client.player != null) {
+                        client.player.playSound(
+                            screen.isLocked ? net.minecraft.sounds.SoundEvents.CHEST_LOCKED : net.minecraft.sounds.SoundEvents.IRON_TRAPDOOR_OPEN,
+                            1.0f,
+                            screen.isLocked ? 1.2f : 1.5f
+                        );
+                        client.player.sendOverlayMessage(
+                            net.minecraft.network.chat.Component.literal(
+                                screen.isLocked
+                                    ? "§6[SpatialWeb] §fScreen Locked by §e" + screen.getOwnerName()
+                                    : "§a[SpatialWeb] §fScreen Unlocked"
+                            )
+                        );
+                    }
+                    if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
+                        com.example.spatialweb.network.SpatialNetworking.sendToggleLock(screen.getId(), screen.isLocked);
+                    } else {
+                        SpatialSessionManager.markDirty();
+                    }
+                    return true;
+                } else if (zone == SpatialScreen.HitZone.MINIMIZE_BAR) {
+                    unfocusKeyboard(true);
+                    Minecraft client = Minecraft.getInstance();
+                    if (!screen.canLocalPlayerModify()) {
+                        notifyLocked(client, screen);
+                        return true;
+                    }
                     screen.toggleMinimized();
+                    if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
+                        com.example.spatialweb.network.SpatialNetworking.sendToggleMinimize(screen.getId(), screen.isMinimized);
+                    }
                     return true;
                 } else if (zone == SpatialScreen.HitZone.FOLLOW_BUTTON) {
                     unfocusKeyboard(true);
-                    screen.toggleFollowMode();
                     Minecraft client = Minecraft.getInstance();
+                    if (!screen.canLocalPlayerModify()) {
+                        notifyLocked(client, screen);
+                        return true;
+                    }
+                    screen.toggleFollowMode();
                     if (client.player != null) {
                         client.player.playSound(
                             net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK.value(),
@@ -295,9 +396,18 @@ public class SpatialManager {
                             )
                         );
                     }
+                    if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
+                        Vec3 off = screen.followOffset != null ? screen.followOffset : Vec3.ZERO;
+                        com.example.spatialweb.network.SpatialNetworking.sendToggleFollow(screen.getId(), screen.isFollowingPlayer, off.x, off.y, off.z);
+                    }
                     return true;
                 } else if (zone == SpatialScreen.HitZone.TOP_BAR) {
                     unfocusKeyboard(true);
+                    Minecraft client = Minecraft.getInstance();
+                    if (!screen.canLocalPlayerModify()) {
+                        notifyLocked(client, screen);
+                        return true;
+                    }
                     screen.dragDistance = currentHit.distance();
                     screen.beginMove(
                         clientEyePosition().add(clientViewVector().scale(screen.dragDistance))
@@ -306,11 +416,20 @@ public class SpatialManager {
                     return true;
                 } else if (zone.name().startsWith("CORNER_")) {
                     unfocusKeyboard(true);
+                    Minecraft client = Minecraft.getInstance();
+                    if (!screen.canLocalPlayerModify()) {
+                        notifyLocked(client, screen);
+                        return true;
+                    }
                     Vec3 hitPoint = clientEyePosition().add(clientViewVector().scale(currentHit.distance()));
                     screen.beginResize(zone, hitPoint);
                     activeManipulatedScreen = screen;
                     return true;
                 } else if (zone == SpatialScreen.HitZone.WEB && screen.browser != null) {
+                    if (!screen.canLocalPlayerInteract()) {
+                        notifyLocked(Minecraft.getInstance(), screen);
+                        return true;
+                    }
                     handleWebClick(screen, bx, by, buttonInfo);
                     return true;
                 }
@@ -321,11 +440,52 @@ public class SpatialManager {
                 if (shiftHeld) {
                     unfocusKeyboard(true);
                     rightClickHoldStart = 0;
+                    if (!screen.canLocalPlayerModify()) {
+                        notifyLocked(client, screen);
+                        return true;
+                    }
                     client.gui.setScreen(new SpatialScreenSettingsScreen(screen));
+                    return true;
+                }
+                if (zone == SpatialScreen.HitZone.LOCK_BUTTON) {
+                    unfocusKeyboard(true);
+                    if (!screen.canLocalPlayerLock()) {
+                        if (client.player != null) {
+                            client.player.playSound(net.minecraft.sounds.SoundEvents.CHEST_LOCKED, 1.0f, 1.0f);
+                            client.player.sendOverlayMessage(
+                                net.minecraft.network.chat.Component.literal("§c[SpatialWeb] §fOnly §e" + screen.getOwnerName() + "§f or an OP can lock/unlock this screen!")
+                            );
+                        }
+                        return true;
+                    }
+                    screen.toggleLock();
+                    if (client.player != null) {
+                        client.player.playSound(
+                            screen.isLocked ? net.minecraft.sounds.SoundEvents.CHEST_LOCKED : net.minecraft.sounds.SoundEvents.IRON_TRAPDOOR_OPEN,
+                            1.0f,
+                            screen.isLocked ? 1.2f : 1.5f
+                        );
+                        client.player.sendOverlayMessage(
+                            net.minecraft.network.chat.Component.literal(
+                                screen.isLocked
+                                    ? "§6[SpatialWeb] §fScreen Locked by §e" + screen.getOwnerName()
+                                    : "§a[SpatialWeb] §fScreen Unlocked"
+                            )
+                        );
+                    }
+                    if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
+                        com.example.spatialweb.network.SpatialNetworking.sendToggleLock(screen.getId(), screen.isLocked);
+                    } else {
+                        SpatialSessionManager.markDirty();
+                    }
                     return true;
                 }
                 if (zone == SpatialScreen.HitZone.FOLLOW_BUTTON) {
                     unfocusKeyboard(true);
+                    if (!screen.canLocalPlayerModify()) {
+                        notifyLocked(client, screen);
+                        return true;
+                    }
                     screen.toggleFollowMode();
                     if (client.player != null) {
                         client.player.playSound(
@@ -341,10 +501,18 @@ public class SpatialManager {
                             )
                         );
                     }
+                    if (com.example.spatialweb.network.SpatialNetworking.isServerAvailable()) {
+                        Vec3 off = screen.followOffset != null ? screen.followOffset : Vec3.ZERO;
+                        com.example.spatialweb.network.SpatialNetworking.sendToggleFollow(screen.getId(), screen.isFollowingPlayer, off.x, off.y, off.z);
+                    }
                     return true;
                 }
                 if (zone == SpatialScreen.HitZone.TOP_BAR) {
                     unfocusKeyboard(true);
+                    if (!screen.canLocalPlayerModify()) {
+                        notifyLocked(client, screen);
+                        return true;
+                    }
                     if (screen.currentRotAxis != SpatialScreen.RotAxis.NONE) {
                         screen.cycleRotationAxis();
                         rightClickTriggeredCycle = true;
@@ -354,6 +522,10 @@ public class SpatialManager {
                     }
                     return true;
                 } else if (zone == SpatialScreen.HitZone.WEB && screen.browser != null) {
+                    if (!screen.canLocalPlayerInteract()) {
+                        notifyLocked(client, screen);
+                        return true;
+                    }
                     handleWebClick(screen, bx, by, buttonInfo);
                     return true;
                 }
@@ -493,6 +665,135 @@ public class SpatialManager {
 
     private static Vec3 clientEyePosition() {
         return Minecraft.getInstance().player.getEyePosition(1.0f);
+    }
+
+    private static void notifyLocked(Minecraft client, SpatialScreen screen) {
+        if (client != null && client.player != null) {
+            client.player.playSound(net.minecraft.sounds.SoundEvents.CHEST_LOCKED, 0.8f, 1.2f);
+            client.player.sendOverlayMessage(
+                net.minecraft.network.chat.Component.literal("§c[SpatialWeb] §fThis screen is locked by §e" + screen.getOwnerName() + "§f.")
+            );
+        }
+    }
+
+    public static void syncAllFromServer(List<com.example.spatialweb.network.SpatialScreenData> serverScreens) {
+        Minecraft client = Minecraft.getInstance();
+        if (client == null) return;
+
+        closeAllInstantly();
+
+        if (serverScreens == null) return;
+        for (var data : serverScreens) {
+            SpatialScreen s = new SpatialScreen(
+                data.id(),
+                data.ownerUuid(),
+                data.ownerName(),
+                data.isLocked(),
+                new Vec3(data.x(), data.y(), data.z()),
+                data.yaw(), data.pitch(), data.roll(),
+                data.width(), data.height(),
+                data.url(),
+                client.level != null ? client.level.dimension().identifier().toString() : "minecraft:overworld"
+            );
+            s.isFollowingPlayer = data.isFollowing();
+            s.followingPlayerUuid = data.followingPlayerUuid();
+            s.followOffset = new Vec3(data.followOffsetX(), data.followOffsetY(), data.followOffsetZ());
+            s.isMinimized = data.isMinimized();
+            SCREENS.add(s);
+        }
+        System.out.println("[SpatialWeb] Synced " + SCREENS.size() + " screens from server.");
+    }
+
+    public static void addScreenFromServer(com.example.spatialweb.network.SpatialScreenData data) {
+        for (SpatialScreen s : SCREENS) {
+            if (s.id.equals(data.id())) return;
+        }
+
+        Minecraft client = Minecraft.getInstance();
+        SpatialScreen s = new SpatialScreen(
+            data.id(),
+            data.ownerUuid(),
+            data.ownerName(),
+            data.isLocked(),
+            new Vec3(data.x(), data.y(), data.z()),
+            data.yaw(), data.pitch(), data.roll(),
+            data.width(), data.height(),
+            data.url(),
+            client.level != null ? client.level.dimension().identifier().toString() : "minecraft:overworld"
+        );
+        s.isFollowingPlayer = data.isFollowing();
+        s.followingPlayerUuid = data.followingPlayerUuid();
+        s.followOffset = new Vec3(data.followOffsetX(), data.followOffsetY(), data.followOffsetZ());
+        s.isMinimized = data.isMinimized();
+        SCREENS.add(s);
+    }
+
+    public static void updateScreenTransformFromServer(com.example.spatialweb.network.SpatialScreenData data) {
+        for (SpatialScreen s : SCREENS) {
+            if (s.id.equals(data.id())) {
+                if (activeManipulatedScreen == s) return;
+                s.position = new Vec3(data.x(), data.y(), data.z());
+                s.yawDeg = data.yaw();
+                s.pitchDeg = data.pitch();
+                s.rollDeg = data.roll();
+                s.width = data.width();
+                s.height = data.height();
+                s.updateRotationFromAngles();
+                return;
+            }
+        }
+    }
+
+    public static void updateScreenLockFromServer(java.util.UUID id, boolean locked) {
+        for (SpatialScreen s : SCREENS) {
+            if (s.id.equals(id)) {
+                s.isLocked = locked;
+                return;
+            }
+        }
+    }
+
+    public static void updateScreenFollowFromServer(com.example.spatialweb.network.SpatialScreenData data) {
+        for (SpatialScreen s : SCREENS) {
+            if (s.id.equals(data.id())) {
+                s.isFollowingPlayer = data.isFollowing();
+                s.followingPlayerUuid = data.followingPlayerUuid();
+                s.followOffset = new Vec3(data.followOffsetX(), data.followOffsetY(), data.followOffsetZ());
+                return;
+            }
+        }
+    }
+
+    public static void updateScreenMinimizeFromServer(java.util.UUID id, boolean minimized) {
+        for (SpatialScreen s : SCREENS) {
+            if (s.id.equals(id)) {
+                s.isMinimized = minimized;
+                return;
+            }
+        }
+    }
+
+    public static void navigateUrlFromServer(java.util.UUID id, String url) {
+        for (SpatialScreen s : SCREENS) {
+            if (s.id.equals(id)) {
+                s.loadUrl(url);
+                return;
+            }
+        }
+    }
+
+    public static void deleteScreenFromServer(java.util.UUID id) {
+        for (SpatialScreen s : SCREENS) {
+            if (s.id.equals(id)) {
+                if (keyboardFocusedScreen == s) unfocusKeyboard();
+                if (activeManipulatedScreen == s) {
+                    s.endManipulation();
+                    activeManipulatedScreen = null;
+                }
+                s.beginClose();
+                return;
+            }
+        }
     }
 
     private static Vec3 clientViewVector() {

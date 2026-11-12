@@ -1,0 +1,381 @@
+package com.example.spatialweb.server;
+
+import com.example.spatialweb.network.SpatialC2SPayload;
+import com.example.spatialweb.network.SpatialNetworking;
+import com.example.spatialweb.network.SpatialS2CPayload;
+import com.example.spatialweb.network.SpatialScreenData;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.players.NameAndId;
+import net.minecraft.world.level.storage.LevelResource;
+
+import java.io.Reader;
+import java.io.Writer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+
+public class SpatialServerManager {
+    private static final Map<UUID, ServerSpatialScreen> SCREENS = new ConcurrentHashMap<>();
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static MinecraftServer activeServer = null;
+
+    public static void init() {
+        ServerLifecycleEvents.SERVER_STARTED.register(server -> {
+            activeServer = server;
+            loadScreens(server);
+        });
+
+        ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            saveScreens(server);
+            SCREENS.clear();
+            activeServer = null;
+        });
+
+        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
+            ServerPlayer player = handler.getPlayer();
+            server.execute(() -> syncPlayer(player, server));
+        });
+
+        ServerPlayNetworking.registerGlobalReceiver(SpatialC2SPayload.TYPE, (payload, context) -> {
+            ServerPlayer player = context.player();
+            MinecraftServer server = context.server();
+            server.execute(() -> handleC2S(payload, player, server));
+        });
+    }
+
+    public static boolean isOwnerOrOp(ServerPlayer player, UUID ownerUuid) {
+        if (player.getUUID().equals(ownerUuid)) return true;
+        return isOp(player);
+    }
+
+    public static boolean isOp(ServerPlayer player) {
+        MinecraftServer server = player.level().getServer();
+        if (server == null) return false;
+        NameAndId nameAndId = new NameAndId(player.getGameProfile());
+        if (server.isSingleplayerOwner(nameAndId)) return true;
+        return server.getPlayerList().isOp(nameAndId);
+    }
+
+    public static void syncPlayer(ServerPlayer player, MinecraftServer server) {
+        if (!ServerPlayNetworking.canSend(player, SpatialS2CPayload.TYPE)) {
+            return; // Vanilla client, ignore
+        }
+
+        String dim = player.level().dimension().identifier().toString();
+        List<SpatialScreenData> list = new ArrayList<>();
+        for (ServerSpatialScreen screen : SCREENS.values()) {
+            if (screen.dimension.equals(dim)) {
+                list.add(screen.toData());
+            }
+        }
+
+        boolean playerIsOp = isOp(player);
+        SpatialS2CPayload payload = new SpatialS2CPayload(
+            SpatialS2CPayload.Action.SYNC_ALL,
+            playerIsOp,
+            "Syncing " + list.size() + " screens",
+            null,
+            null,
+            list
+        );
+
+        ServerPlayNetworking.send(player, payload);
+    }
+
+    private static void handleC2S(SpatialC2SPayload payload, ServerPlayer player, MinecraftServer server) {
+        String dim = player.level().dimension().identifier().toString();
+        switch (payload.action()) {
+            case CREATE -> {
+                UUID screenId = payload.screenId() != null ? payload.screenId() : UUID.randomUUID();
+                ServerSpatialScreen screen = new ServerSpatialScreen(
+                    screenId,
+                    dim,
+                    player.getUUID(),
+                    player.getName().getString(),
+                    payload.strData(),
+                    payload.x(), payload.y(), payload.z(),
+                    payload.yaw(), payload.pitch(), payload.roll(),
+                    payload.width(), payload.height(),
+                    payload.flag()
+                );
+                SCREENS.put(screen.id, screen);
+                saveScreensThrottled(server);
+
+                SpatialS2CPayload s2c = new SpatialS2CPayload(
+                    SpatialS2CPayload.Action.SCREEN_CREATED,
+                    false,
+                    "",
+                    screen.id,
+                    screen.toData(),
+                    null
+                );
+                broadcastToDimension(server, dim, s2c, null);
+            }
+            case UPDATE_TRANSFORM -> {
+                if (payload.screenId() == null) return;
+                ServerSpatialScreen screen = SCREENS.get(payload.screenId());
+                if (screen == null) return;
+                if (screen.isLocked && !isOwnerOrOp(player, screen.ownerUuid)) {
+                    sendActionMessage(player, "§c[SpatialWeb] Screen is locked by " + screen.ownerName);
+                    return;
+                }
+
+                screen.x = payload.x();
+                screen.y = payload.y();
+                screen.z = payload.z();
+                screen.yaw = payload.yaw();
+                screen.pitch = payload.pitch();
+                screen.roll = payload.roll();
+                screen.width = payload.width();
+                screen.height = payload.height();
+
+                SpatialS2CPayload s2c = new SpatialS2CPayload(
+                    SpatialS2CPayload.Action.UPDATE_TRANSFORM,
+                    false,
+                    "",
+                    screen.id,
+                    screen.toData(),
+                    null
+                );
+                broadcastToDimension(server, dim, s2c, player);
+                saveScreensThrottled(server);
+            }
+            case TOGGLE_LOCK -> {
+                if (payload.screenId() == null) return;
+                ServerSpatialScreen screen = SCREENS.get(payload.screenId());
+                if (screen == null) return;
+                if (!isOwnerOrOp(player, screen.ownerUuid)) {
+                    sendActionMessage(player, "§c[SpatialWeb] Only " + screen.ownerName + " or an OP can lock/unlock this screen!");
+                    return;
+                }
+
+                screen.isLocked = payload.flag();
+                SpatialS2CPayload s2c = new SpatialS2CPayload(
+                    SpatialS2CPayload.Action.UPDATE_LOCK,
+                    false,
+                    "",
+                    screen.id,
+                    screen.toData(),
+                    null
+                );
+                broadcastToDimension(server, dim, s2c, null);
+                saveScreensThrottled(server);
+            }
+            case TOGGLE_FOLLOW -> {
+                if (payload.screenId() == null) return;
+                ServerSpatialScreen screen = SCREENS.get(payload.screenId());
+                if (screen == null) return;
+                if (screen.isLocked && !isOwnerOrOp(player, screen.ownerUuid)) {
+                    sendActionMessage(player, "§c[SpatialWeb] Screen is locked by " + screen.ownerName);
+                    return;
+                }
+
+                screen.isFollowing = payload.flag();
+                screen.followingPlayerUuid = screen.isFollowing ? player.getUUID() : null;
+                screen.followOffsetX = payload.ox();
+                screen.followOffsetY = payload.oy();
+                screen.followOffsetZ = payload.oz();
+
+                SpatialS2CPayload s2c = new SpatialS2CPayload(
+                    SpatialS2CPayload.Action.UPDATE_FOLLOW,
+                    false,
+                    "",
+                    screen.id,
+                    screen.toData(),
+                    null
+                );
+                broadcastToDimension(server, dim, s2c, null);
+                saveScreensThrottled(server);
+            }
+            case TOGGLE_MINIMIZE -> {
+                if (payload.screenId() == null) return;
+                ServerSpatialScreen screen = SCREENS.get(payload.screenId());
+                if (screen == null) return;
+                if (screen.isLocked && !isOwnerOrOp(player, screen.ownerUuid)) {
+                    sendActionMessage(player, "§c[SpatialWeb] Screen is locked by " + screen.ownerName);
+                    return;
+                }
+
+                screen.isMinimized = payload.flag();
+                SpatialS2CPayload s2c = new SpatialS2CPayload(
+                    SpatialS2CPayload.Action.UPDATE_MINIMIZE,
+                    false,
+                    "",
+                    screen.id,
+                    screen.toData(),
+                    null
+                );
+                broadcastToDimension(server, dim, s2c, null);
+                saveScreensThrottled(server);
+            }
+            case NAVIGATE_URL -> {
+                if (payload.screenId() == null) return;
+                ServerSpatialScreen screen = SCREENS.get(payload.screenId());
+                if (screen == null) return;
+                if (screen.isLocked && !isOwnerOrOp(player, screen.ownerUuid)) {
+                    sendActionMessage(player, "§c[SpatialWeb] Screen is locked by " + screen.ownerName);
+                    return;
+                }
+
+                screen.url = payload.strData();
+                SpatialS2CPayload s2c = new SpatialS2CPayload(
+                    SpatialS2CPayload.Action.NAVIGATE_URL,
+                    false,
+                    screen.url,
+                    screen.id,
+                    screen.toData(),
+                    null
+                );
+                broadcastToDimension(server, dim, s2c, player);
+                saveScreensThrottled(server);
+            }
+            case DELETE -> {
+                if (payload.screenId() == null) return;
+                ServerSpatialScreen screen = SCREENS.get(payload.screenId());
+                if (screen == null) return;
+                if (!isOwnerOrOp(player, screen.ownerUuid)) {
+                    sendActionMessage(player, "§c[SpatialWeb] Only " + screen.ownerName + " or an OP can delete this screen!");
+                    return;
+                }
+
+                SCREENS.remove(screen.id);
+                SpatialS2CPayload s2c = new SpatialS2CPayload(
+                    SpatialS2CPayload.Action.SCREEN_DELETED,
+                    false,
+                    "",
+                    screen.id,
+                    null,
+                    null
+                );
+                broadcastToDimension(server, dim, s2c, null);
+                saveScreensThrottled(server);
+            }
+            case DELETE_ALL -> {
+                boolean playerIsOp = isOp(player);
+                List<UUID> toDelete = new ArrayList<>();
+                for (ServerSpatialScreen screen : SCREENS.values()) {
+                    if (screen.dimension.equals(dim)) {
+                        if (playerIsOp || screen.ownerUuid.equals(player.getUUID())) {
+                            toDelete.add(screen.id);
+                        }
+                    }
+                }
+                for (UUID id : toDelete) {
+                    SCREENS.remove(id);
+                    SpatialS2CPayload s2c = new SpatialS2CPayload(
+                        SpatialS2CPayload.Action.SCREEN_DELETED,
+                        false,
+                        "",
+                        id,
+                        null,
+                        null
+                    );
+                    broadcastToDimension(server, dim, s2c, null);
+                }
+                if (!toDelete.isEmpty()) {
+                    saveScreensThrottled(server);
+                }
+            }
+            case REQUEST_SYNC -> {
+                syncPlayer(player, server);
+            }
+        }
+    }
+
+    public static void broadcastToDimension(
+        MinecraftServer server,
+        String dimension,
+        SpatialS2CPayload payload,
+        ServerPlayer exclude
+    ) {
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            if (player == exclude) continue;
+            if (player.level().dimension().identifier().toString().equals(dimension)) {
+                if (ServerPlayNetworking.canSend(player, SpatialS2CPayload.TYPE)) {
+                    ServerPlayNetworking.send(player, payload);
+                }
+            }
+        }
+    }
+
+    public static void sendActionMessage(ServerPlayer player, String message) {
+        if (ServerPlayNetworking.canSend(player, SpatialS2CPayload.TYPE)) {
+            SpatialS2CPayload s2c = new SpatialS2CPayload(
+                SpatialS2CPayload.Action.ACTION_MESSAGE,
+                false,
+                message,
+                null,
+                null,
+                null
+            );
+            ServerPlayNetworking.send(player, s2c);
+        } else {
+            player.sendSystemMessage(net.minecraft.network.chat.Component.literal(message));
+        }
+    }
+
+    private static long lastSaveMs = 0L;
+    private static void saveScreensThrottled(MinecraftServer server) {
+        long now = System.currentTimeMillis();
+        if (now - lastSaveMs > 3000) {
+            lastSaveMs = now;
+            saveScreens(server);
+        }
+    }
+
+    public static void saveScreens(MinecraftServer server) {
+        if (server == null) return;
+        try {
+            Path saveDir = server.getWorldPath(LevelResource.ROOT);
+            Files.createDirectories(saveDir);
+            Path saveFile = saveDir.resolve("spatialweb_screens.json");
+
+            JsonArray array = new JsonArray();
+            for (ServerSpatialScreen screen : SCREENS.values()) {
+                array.add(screen.toJson());
+            }
+
+            try (Writer writer = Files.newBufferedWriter(saveFile)) {
+                GSON.toJson(array, writer);
+            }
+        } catch (Throwable t) {
+            System.err.println("[SpatialWeb Server] Error saving screens: " + t.getMessage());
+        }
+    }
+
+    public static void loadScreens(MinecraftServer server) {
+        if (server == null) return;
+        try {
+            Path saveFile = server.getWorldPath(LevelResource.ROOT).resolve("spatialweb_screens.json");
+            if (!Files.exists(saveFile)) return;
+
+            SCREENS.clear();
+            try (Reader reader = Files.newBufferedReader(saveFile)) {
+                JsonElement parsed = JsonParser.parseReader(reader);
+                if (parsed != null && parsed.isJsonArray()) {
+                    for (JsonElement elem : parsed.getAsJsonArray()) {
+                        if (elem.isJsonObject()) {
+                            ServerSpatialScreen s = ServerSpatialScreen.fromJson(elem.getAsJsonObject());
+                            if (s != null) {
+                                SCREENS.put(s.id, s);
+                            }
+                        }
+                    }
+                }
+            }
+            System.out.println("[SpatialWeb Server] Loaded " + SCREENS.size() + " screens from " + saveFile);
+        } catch (Throwable t) {
+            System.err.println("[SpatialWeb Server] Error loading screens: " + t.getMessage());
+        }
+    }
+}

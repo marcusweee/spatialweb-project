@@ -1,5 +1,6 @@
 package com.example.spatialweb;
 
+import com.example.spatialweb.network.SpatialNetworking;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.dimaskama.mcef.api.MCEFApi;
 import net.fabricmc.api.ClientModInitializer;
@@ -43,11 +44,14 @@ public class SpatialWebClient implements ClientModInitializer {
             "key.spatialweb.delete_all", InputConstants.Type.KEYBOARD, SpatialConfig.INSTANCE.deleteAllKey, CATEGORY
         ));
         SpatialWorldRenderer.register();
+        SpatialNetworking.initClient();
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
+            SpatialNetworking.sendRequestSync();
             SpatialSessionManager.onJoin(client);
         });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            SpatialNetworking.resetClientState();
             SpatialSessionManager.onDisconnect(client);
         });
         ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {

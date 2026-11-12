@@ -9,8 +9,16 @@ import org.joml.Vector3f;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.UUID;
 
 public class SpatialScreen {
+    public final UUID id;
+    public UUID ownerUuid;
+    public String ownerName = "Player";
+    public boolean isLocked = false;
+    public float lockButtonHoverProgress = 0.0f;
+    public UUID followingPlayerUuid = null;
+
     public Vec3 position;
     public float width = 2.4f;
     public float height = 1.35f;
@@ -40,7 +48,7 @@ public class SpatialScreen {
     public static final double HANDLE_POPUP_DISTANCE = 6.0;
     public static final long ROTATION_IDLE_TIMEOUT_MS = 5000L;
 
-    public enum HitZone { NONE, WEB, FRAME_MARGIN, TOP_BAR, MINIMIZE_BAR, FOLLOW_BUTTON, CORNER_TL, CORNER_TR, CORNER_BL, CORNER_BR }
+    public enum HitZone { NONE, WEB, FRAME_MARGIN, TOP_BAR, MINIMIZE_BAR, FOLLOW_BUTTON, LOCK_BUTTON, CORNER_TL, CORNER_TR, CORNER_BL, CORNER_BR }
     public enum RotAxis { NONE, X, Y, Z }
 
     public RotAxis currentRotAxis = RotAxis.NONE;
@@ -98,6 +106,19 @@ public class SpatialScreen {
     public record RayHit(SpatialScreen screen, double distance, float u, float v, HitZone zone) {}
 
     public SpatialScreen(Vec3 pos, Vec3 facingPoint, String url) {
+        this(UUID.randomUUID(), pos, facingPoint, url);
+    }
+
+    public SpatialScreen(UUID id, Vec3 pos, Vec3 facingPoint, String url) {
+        this.id = id != null ? id : UUID.randomUUID();
+        Minecraft mc = Minecraft.getInstance();
+        if (mc != null && mc.player != null) {
+            this.ownerUuid = mc.player.getUUID();
+            this.ownerName = mc.player.getName().getString();
+        } else {
+            this.ownerUuid = UUID.randomUUID();
+            this.ownerName = "Player";
+        }
         this.position = pos;
         this.currentUrl = normalizeUrl(url);
         Vec3 dir = facingPoint.subtract(pos);
@@ -111,7 +132,6 @@ public class SpatialScreen {
         this.rollDeg = 0.0f;
         updateRotationFromAngles();
 
-        Minecraft mc = Minecraft.getInstance();
         if (mc != null && mc.level != null) {
             this.dimension = mc.level.dimension().identifier().toString();
         }
@@ -129,6 +149,36 @@ public class SpatialScreen {
         String url,
         String dimension
     ) {
+        this(UUID.randomUUID(), null, null, false, pos, yaw, pitch, roll, width, height, url, dimension);
+    }
+
+    public SpatialScreen(
+        UUID id,
+        UUID ownerUuid,
+        String ownerName,
+        boolean isLocked,
+        Vec3 pos,
+        float yaw,
+        float pitch,
+        float roll,
+        float width,
+        float height,
+        String url,
+        String dimension
+    ) {
+        this.id = id != null ? id : UUID.randomUUID();
+        Minecraft mc = Minecraft.getInstance();
+        if (ownerUuid != null) {
+            this.ownerUuid = ownerUuid;
+            this.ownerName = (ownerName != null && !ownerName.isBlank()) ? ownerName : "Player";
+        } else if (mc != null && mc.player != null) {
+            this.ownerUuid = mc.player.getUUID();
+            this.ownerName = mc.player.getName().getString();
+        } else {
+            this.ownerUuid = UUID.randomUUID();
+            this.ownerName = (ownerName != null && !ownerName.isBlank()) ? ownerName : "Player";
+        }
+        this.isLocked = isLocked;
         this.position = pos;
         this.yawDeg = yaw;
         this.pitchDeg = pitch;
@@ -384,6 +434,47 @@ public class SpatialScreen {
         return Math.clamp(Math.min(desired, maxHalfW), getHandleThickness() * 2.5f, BASE_BOTTOM_BAR_HALF_WIDTH * 1.5f);
     }
 
+    public UUID getId() { return id; }
+    public UUID getOwnerUuid() { return ownerUuid; }
+    public String getOwnerName() { return ownerName != null ? ownerName : "Player"; }
+    public boolean isLocked() { return isLocked; }
+    public void setLocked(boolean locked) { this.isLocked = locked; }
+    public void toggleLock() { this.isLocked = !this.isLocked; }
+    public float getLockButtonCenterX() { return -getFollowButtonCenterX(); }
+
+    public boolean isLocalPlayerOwner() {
+        Minecraft client = Minecraft.getInstance();
+        if (client == null || client.player == null) return true;
+        return ownerUuid != null && ownerUuid.equals(client.player.getUUID());
+    }
+
+    public boolean isLocalPlayerOp() {
+        Minecraft client = Minecraft.getInstance();
+        if (client == null) return true;
+        if (client.hasSingleplayerServer()) return true;
+        return com.example.spatialweb.network.SpatialNetworking.isClientOp();
+    }
+
+    public boolean isLocalPlayerOwnerOrOp() {
+        return isLocalPlayerOwner() || isLocalPlayerOp();
+    }
+
+    public boolean canLocalPlayerInteract() {
+        return !isLocked || isLocalPlayerOwnerOrOp();
+    }
+
+    public boolean canLocalPlayerModify() {
+        return !isLocked || isLocalPlayerOwnerOrOp();
+    }
+
+    public boolean canLocalPlayerLock() {
+        return isLocalPlayerOwnerOrOp();
+    }
+
+    public boolean canLocalPlayerDelete() {
+        return isLocalPlayerOwnerOrOp();
+    }
+
     public void toggleMinimized() {
         this.isMinimized = !this.isMinimized;
         if (this.isMinimized) {
@@ -514,7 +605,7 @@ public class SpatialScreen {
 
         if (canShowHandles) {
             if (!isMinimized) {
-                if (isDraggingMove || currentRotAxis != RotAxis.NONE || activeOrHoveredZone == HitZone.TOP_BAR || activeOrHoveredZone == HitZone.FOLLOW_BUTTON) {
+                if (isDraggingMove || currentRotAxis != RotAxis.NONE || activeOrHoveredZone == HitZone.TOP_BAR || activeOrHoveredZone == HitZone.FOLLOW_BUTTON || activeOrHoveredZone == HitZone.LOCK_BUTTON) {
                     nearBar = true;
                 }
                 if (activeResizeCorner != HitZone.NONE) {
@@ -584,6 +675,11 @@ public class SpatialScreen {
         followButtonHoverProgress = approach(
             followButtonHoverProgress,
             activeOrHoveredZone == HitZone.FOLLOW_BUTTON ? 1.0f : 0.0f,
+            dt * hoverSpeed
+        );
+        lockButtonHoverProgress = approach(
+            lockButtonHoverProgress,
+            activeOrHoveredZone == HitZone.LOCK_BUTTON ? 1.0f : 0.0f,
             dt * hoverSpeed
         );
         minimizeBarHoverProgress = approach(
@@ -702,6 +798,14 @@ public class SpatialScreen {
             return HitZone.FOLLOW_BUTTON;
         }
 
+        // Lock Button (placed symmetrically on the left side of the top move bar)
+        double lockBtnCenterX = getLockButtonCenterX();
+        if (localX < -topHalfW - 0.002
+            && Math.abs(localX - lockBtnCenterX) <= followBtnHalfSize + pad
+            && Math.abs(localY - topBarCenterY) <= followBtnHalfSize + pad) {
+            return HitZone.LOCK_BUTTON;
+        }
+
         // Top move bar
         if (Math.abs(localX) <= topHalfW + pad
             && Math.abs(localY - topBarCenterY) <= thick * 0.5 + pad) {
@@ -784,7 +888,7 @@ public class SpatialScreen {
         updateRotationFromAngles();
     }
 
-    private void updateRotationFromAngles() {
+    public void updateRotationFromAngles() {
         this.rotation.identity()
             .rotateY((float) Math.toRadians(yawDeg))
             .rotateX((float) Math.toRadians(pitchDeg))

@@ -30,6 +30,10 @@ public class KeyboardHandlerMixin {
 
         SpatialScreen focused = SpatialManager.keyboardFocusedScreen;
         if (focused != null && focused.browser != null) {
+            if (!focused.canLocalPlayerInteract()) {
+                SpatialManager.unfocusKeyboard();
+                return;
+            }
             int key = event.key();
             if (key == InputConstants.KEY_ESCAPE) {
                 if (action == InputConstants.PRESS) {
@@ -71,6 +75,10 @@ public class KeyboardHandlerMixin {
 
         SpatialScreen focused = SpatialManager.keyboardFocusedScreen;
         if (focused != null && focused.browser != null) {
+            if (!focused.canLocalPlayerInteract()) {
+                SpatialManager.unfocusKeyboard();
+                return;
+            }
             SpatialBrowserKeyBridge.handleCharTyped(focused.browser, event);
             ci.cancel();
         }

@@ -361,15 +361,25 @@ public final class SpatialWorldRenderer {
                 holdProgress
             );
 
-            // Follow Mode Button (placed just on the right side of the top move bar)
+            // Lock Mode Button (placed symmetrically on the left side of the top move bar)
             float btnGap = screen.getFollowButtonGap();
             float btnSize = barThick * 1.15f;
             float btnHalfW = btnSize * 0.5f;
-            float btnCenterX = topHalfW + btnGap + btnHalfW;
+            float followBtnCenterX = topHalfW + btnGap + btnHalfW;
+            float lockBtnCenterX = -followBtnCenterX;
             float btnCenterY = (topY0 + topY1) * 0.5f;
+
+            drawLockButton(
+                vertices, handleCenter, right, up,
+                lockBtnCenterX, btnCenterY, btnSize,
+                screen.lockButtonHoverProgress, barPopupAlpha,
+                screen.isLocked, screen
+            );
+
+            // Follow Mode Button (placed just on the right side of the top move bar)
             drawFollowButton(
                 vertices, handleCenter, right, up,
-                btnCenterX, btnCenterY, btnSize,
+                followBtnCenterX, btnCenterY, btnSize,
                 screen.followButtonHoverProgress, barPopupAlpha,
                 screen.isFollowingPlayer, screen
             );
@@ -643,6 +653,79 @@ public final class SpatialWorldRenderer {
 
         // Clean single-layer pill body
         addPillH(vertices, center, right, up, bx0, by0, bx1, by1, mainColor);
+    }
+
+    private static void drawLockButton(
+        BufferBuilder vertices,
+        Vec3 center,
+        Vector3f right,
+        Vector3f up,
+        float cx,
+        float cy,
+        float size,
+        float hoverProgress,
+        float popupAlpha,
+        boolean isLocked,
+        SpatialScreen screen
+    ) {
+        float half = size * 0.5f;
+        float expand = 0.003f * hoverProgress;
+        float bx0 = cx - half - expand;
+        float by0 = cy - half - expand;
+        float bx1 = cx + half + expand;
+        float by1 = cy + half + expand;
+
+        int chromeRgb = screen.chromeColor & 0x00FFFFFF;
+        int activeAccentRgb = 0xF59E0B; // Vibrant amber / gold for lock
+
+        // Glow
+        int glowRgb = isLocked ? activeAccentRgb : chromeRgb;
+        float glowStrength = (isLocked ? (0.45f + 0.55f * hoverProgress) : (0.16f + 0.65f * hoverProgress)) * popupAlpha;
+        addPillOuterGlow(vertices, center, right, up, bx0, by0, bx1, by1, (0xCC << 24) | glowRgb, glowStrength);
+
+        // Body background
+        int restBgArgb = isLocked ? (0xEE << 24) | 0x451A03 : (0xDD << 24) | lerpColor(0x181F2A, chromeRgb, 0.15f);
+        int hoverBgArgb = isLocked ? (0xFF << 24) | 0x78350F : (0xF5 << 24) | lerpColor(0x283244, chromeRgb, 0.30f);
+        int bgColor = scaleAlpha(lerpColor(restBgArgb, hoverBgArgb, hoverProgress), popupAlpha);
+        addPillH(vertices, center, right, up, bx0, by0, bx1, by1, bgColor);
+
+        if (isLocked) {
+            float pulse = 0.5f + 0.5f * (float) Math.sin(System.currentTimeMillis() * 0.007);
+            int activeRing = scaleAlpha(lerpColor(0xD97706, 0xFBBF24, pulse), popupAlpha * 0.85f);
+            addPillOuterGlow(vertices, center, right, up, bx0, by0, bx1, by1, activeRing, 0.35f * popupAlpha);
+        }
+
+        // Icon inside button: Padlock
+        int iconRestColor = isLocked ? 0xFEF3C7 : 0xD0EEEEEE;
+        int iconHoverColor = 0xFFFFFFFF;
+        int iconColor = scaleAlpha(lerpColor(iconRestColor, iconHoverColor, hoverProgress), popupAlpha);
+
+        // Padlock body (rounded pill)
+        float bodyHalfW = size * 0.26f;
+        float bodyY0 = cy - size * 0.28f;
+        float bodyY1 = cy + size * 0.05f;
+        addPillH(vertices, center, right, up, cx - bodyHalfW, bodyY0, cx + bodyHalfW, bodyY1, iconColor);
+
+        // Keyhole dot inside padlock body
+        int keyholeColor = scaleAlpha(isLocked ? 0x451A03 : 0x181F2A, popupAlpha);
+        addCircle(vertices, center, right, up, cx, (bodyY0 + bodyY1) * 0.5f, size * 0.055f, keyholeColor);
+
+        // Padlock shackle (arch on top of body)
+        float shackleR = size * 0.15f;
+        float shackleThick = size * 0.065f;
+        float shackleBaseY = bodyY1 - 0.002f;
+        float shackleTopY = cy + size * 0.27f;
+
+        if (isLocked) {
+            // Closed shackle
+            addPillH(vertices, center, right, up, cx - shackleR, shackleBaseY, cx - shackleR + shackleThick, shackleTopY, iconColor);
+            addPillH(vertices, center, right, up, cx + shackleR - shackleThick, shackleBaseY, cx + shackleR, shackleTopY, iconColor);
+            addPillH(vertices, center, right, up, cx - shackleR, shackleTopY - shackleThick, cx + shackleR, shackleTopY, iconColor);
+        } else {
+            // Open shackle (raised and swung open to the right)
+            addPillH(vertices, center, right, up, cx - shackleR, shackleBaseY, cx - shackleR + shackleThick, shackleTopY + size * 0.06f, iconColor);
+            addPillH(vertices, center, right, up, cx - shackleR, shackleTopY + size * 0.06f - shackleThick, cx + shackleR * 0.4f, shackleTopY + size * 0.06f, iconColor);
+        }
     }
 
     private static void drawFollowButton(
