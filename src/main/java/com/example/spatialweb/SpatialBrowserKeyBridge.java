@@ -151,13 +151,29 @@ public final class SpatialBrowserKeyBridge {
           let lastReportedSig = '';
 
           function reportMedia(action, v) {
-            if (!v) v = document.querySelector('video');
-            if (!v || isNaN(v.currentTime)) return;
-            if (Date.now() < (window.__spatialIgnoreMediaUntilMs || 0)) return;
             if (window.__spatialApplyingRemoteMedia) return;
             if (document.querySelector('.ad-showing, .ad-interrupting')) return;
-            const curTime = Math.round(v.currentTime * 100) / 100;
-            const isPaused = v.paused ? 1 : 0;
+
+            const yt = document.getElementById('movie_player');
+            if (!v) v = document.querySelector('video');
+
+            let curTime = 0.0;
+            let isPaused = 0;
+
+            if (yt && typeof yt.getPlayerState === 'function') {
+              const state = yt.getPlayerState();
+              isPaused = (state === 2 || state === -1 || state === 0) ? 1 : 0;
+              curTime = typeof yt.getCurrentTime === 'function' ? yt.getCurrentTime() : (v ? v.currentTime : 0);
+            } else if (v) {
+              isPaused = v.paused ? 1 : 0;
+              curTime = v.currentTime;
+            } else {
+              return;
+            }
+
+            if (isNaN(curTime)) return;
+            curTime = Math.round(curTime * 100) / 100;
+
             const sig = action + ':' + isPaused + ':' + curTime;
             if (sig === lastReportedSig && action !== 'seek') return;
             lastReportedSig = sig;
@@ -165,38 +181,53 @@ public final class SpatialBrowserKeyBridge {
             console.debug('__SPATIAL_MEDIA__:' + action + ':' + isPaused + ':' + curTime);
           }
 
+          const onLocalMediaChange = (action, el) => {
+            if (window.__spatialApplyingRemoteMedia) return;
+            window.__spatialIgnoreRemoteUntilMs = Date.now() + 1500;
+            setTimeout(() => reportMedia(action, el), 60);
+          };
+
           document.addEventListener('play', (e) => {
             if (e.target && e.target.tagName === 'VIDEO') {
-              window.__spatialLocalMediaPaused = false;
-              window.__spatialIgnoreMediaUntilMs = Date.now() + 2000;
-              setTimeout(() => reportMedia('play', e.target), 60);
+              onLocalMediaChange('play', e.target);
             }
           }, true);
 
           document.addEventListener('pause', (e) => {
             if (e.target && e.target.tagName === 'VIDEO') {
-              window.__spatialLocalMediaPaused = true;
-              window.__spatialIgnoreMediaUntilMs = Date.now() + 2000;
-              setTimeout(() => reportMedia('pause', e.target), 60);
+              onLocalMediaChange('pause', e.target);
             }
           }, true);
 
           document.addEventListener('seeked', (e) => {
             if (e.target && e.target.tagName === 'VIDEO') {
-              window.__spatialIgnoreMediaUntilMs = Date.now() + 2000;
-              setTimeout(() => reportMedia('seek', e.target), 60);
+              onLocalMediaChange('seek', e.target);
             }
           }, true);
 
           setInterval(() => {
-            if (Date.now() < (window.__spatialIgnoreMediaUntilMs || 0)) return;
-            if (window.__spatialLocalMediaPaused) return;
+            if (window.__spatialApplyingRemoteMedia) return;
+            if (Date.now() < (window.__spatialIgnoreRemoteUntilMs || 0)) return;
+            if (document.querySelector('.ad-showing, .ad-interrupting')) return;
+
+            const yt = document.getElementById('movie_player');
             const v = document.querySelector('video');
-            if (v && !v.paused && !document.querySelector('.ad-showing, .ad-interrupting') && !window.__spatialApplyingRemoteMedia) {
-              const curTime = Math.round(v.currentTime * 10) / 10;
-              if (Math.abs(curTime - lastReportedTime) >= 1.5) {
-                lastReportedTime = curTime;
-                console.debug('__SPATIAL_MEDIA__:tick:0:' + curTime);
+
+            let isPaused = true;
+            let curTime = 0.0;
+            if (yt && typeof yt.getPlayerState === 'function') {
+              isPaused = (yt.getPlayerState() !== 1);
+              curTime = typeof yt.getCurrentTime === 'function' ? yt.getCurrentTime() : (v ? v.currentTime : 0);
+            } else if (v) {
+              isPaused = v.paused;
+              curTime = v.currentTime;
+            }
+
+            if (!isPaused && !isNaN(curTime)) {
+              const roundedTime = Math.round(curTime * 10) / 10;
+              if (Math.abs(roundedTime - lastReportedTime) >= 1.5) {
+                lastReportedTime = roundedTime;
+                console.debug('__SPATIAL_MEDIA__:tick:0:' + roundedTime);
               }
             }
           }, 2000);
@@ -1041,55 +1072,53 @@ public final class SpatialBrowserKeyBridge {
             java.util.Locale.ROOT,
             """
             (() => {
+              if (Date.now() < (window.__spatialIgnoreRemoteUntilMs || 0)) return;
+
+              const targetTime = %.3f;
+              const isTick = %b;
+              const shouldPause = %b;
+              const yt = document.getElementById('movie_player');
+              const v = document.querySelector('video');
+
+              // 1. Periodic background drift check (tick):
+              if (isTick) {
+                // A periodic tick MUST NEVER unpause or force-play a paused video!
+                const isLocalPaused = (yt && typeof yt.getPlayerState === 'function') ? (yt.getPlayerState() !== 1) : (v ? v.paused : false);
+                if (isLocalPaused) {
+                  return; // Ignore tick completely while paused!
+                }
+                // When actively playing on both sides, smoothly correct drift if drifted > 2.0s
+                const cur = (yt && typeof yt.getCurrentTime === 'function') ? yt.getCurrentTime() : (v ? v.currentTime : 0);
+                const diff = Math.abs(cur - targetTime);
+                if (diff > 2.0) {
+                  if (yt && typeof yt.seekTo === 'function') {
+                    yt.seekTo(targetTime, true);
+                  } else if (v) {
+                    v.currentTime = targetTime;
+                  }
+                }
+                return;
+              }
+
+              // 2. Explicit play / pause / seek command from another player:
               window.__spatialApplyingRemoteMedia = true;
-              window.__spatialIgnoreMediaUntilMs = Date.now() + 1500;
               try {
                 const ad = document.querySelector('.ad-showing, .ad-interrupting');
-                const v = document.querySelector('video');
                 if (ad && v) {
                   v.muted = true;
                   v.playbackRate = 16.0;
                   if (Number.isFinite(v.duration) && v.duration > 0) v.currentTime = v.duration;
                   const btn = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button-slot button, button.ytp-ad-skip-button');
                   if (btn) btn.click();
-                  return;
                 }
 
-                const targetTime = %.3f;
-                const isTick = %b;
-                const shouldPause = %b;
-                const yt = document.getElementById('movie_player');
-
-                // 1. Periodic background drift check (tick):
-                if (isTick) {
-                  // A periodic tick MUST NEVER unpause or force-play a paused video!
-                  const isLocalPaused = window.__spatialLocalMediaPaused || (yt && typeof yt.getPlayerState === 'function' ? (yt.getPlayerState() === 2) : (v ? v.paused : false));
-                  if (isLocalPaused) {
-                    return; // Ignore tick completely while paused!
-                  }
-                  // When actively playing on both sides, smoothly correct drift if drifted > 2.0s
-                  const cur = yt && typeof yt.getCurrentTime === 'function' ? yt.getCurrentTime() : (v ? v.currentTime : 0);
-                  const diff = Math.abs(cur - targetTime);
-                  if (diff > 2.0) {
-                    if (yt && typeof yt.seekTo === 'function') {
-                      yt.seekTo(targetTime, true);
-                    } else if (v) {
-                      v.currentTime = targetTime;
-                    }
-                  }
-                  return;
-                }
-
-                // 2. Explicit play / pause / seek command from another player:
                 if (shouldPause) {
-                  window.__spatialLocalMediaPaused = true;
                   if (yt && typeof yt.pauseVideo === 'function') {
                     yt.pauseVideo();
                   } else if (v && !v.paused) {
                     v.pause();
                   }
                 } else {
-                  window.__spatialLocalMediaPaused = false;
                   if (yt && typeof yt.playVideo === 'function') {
                     yt.playVideo();
                   } else if (v && v.paused) {
@@ -1097,7 +1126,7 @@ public final class SpatialBrowserKeyBridge {
                   }
                 }
 
-                const cur = yt && typeof yt.getCurrentTime === 'function' ? yt.getCurrentTime() : (v ? v.currentTime : 0);
+                const cur = (yt && typeof yt.getCurrentTime === 'function') ? yt.getCurrentTime() : (v ? v.currentTime : 0);
                 const diff = Math.abs(cur - targetTime);
                 if (diff > 0.6) {
                   if (yt && typeof yt.seekTo === 'function') {
