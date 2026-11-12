@@ -22,7 +22,7 @@ public class SpatialBrowserScreen extends Screen {
     public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
         super.extractRenderState(graphics, mouseX, mouseY, delta);
 
-        if (spatialScreen.browser == null || spatialScreen.browser.getTextureView() == null) {
+        if (!spatialScreen.hasActiveTexture()) {
             extractMenuBackground(graphics);
             return;
         }
@@ -35,7 +35,7 @@ public class SpatialBrowserScreen extends Screen {
         var sampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
         graphics.guiRenderState.addGuiElement(new BlitRenderState(
             RenderPipelines.GUI_TEXTURED,
-            TextureSetup.singleTexture(spatialScreen.browser.getTextureView(), sampler),
+            TextureSetup.singleTexture(spatialScreen.getActiveTextureView(), sampler),
             new Matrix3x2f(),
             left,
             top,

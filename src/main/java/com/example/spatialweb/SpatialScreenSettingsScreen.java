@@ -594,6 +594,26 @@ public class SpatialScreenSettingsScreen extends Screen {
 
         // 8. Bottom Done & Lock buttons (aligned cleanly at bottom right or center)
         int bottomY = this.panelY + this.panelH - 20;
+
+        if (!this.targetScreen.isStreamViewer) {
+            int streamBtnW = 126;
+            Component streamLabel = Component.literal(
+                this.targetScreen.isStreamBroadcasting
+                    ? "§c📡 Stop Broadcast"
+                    : "§b📡 Broadcast Tab"
+            );
+            this.addRenderableWidget(
+                Button.builder(streamLabel, btn -> {
+                    if (this.targetScreen.isStreamBroadcasting) {
+                        SpatialStreamManager.stopBroadcasting(this.targetScreen);
+                    } else {
+                        SpatialStreamManager.startBroadcasting(this.targetScreen);
+                    }
+                    this.clearWidgets();
+                    this.init();
+                }).bounds(contentX, bottomY, streamBtnW, 16).build()
+            );
+        }
         int bottomBtnW = 96;
         if (this.targetScreen.canLocalPlayerLock()) {
             int lockBtnW = 54;

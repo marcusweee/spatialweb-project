@@ -29,6 +29,22 @@ public class SpatialScreen {
     public MCEFBrowser browser;
     public volatile Throwable browserError;
     public String currentUrl;
+    public volatile boolean isStreamViewer = false;
+    public volatile boolean isStreamBroadcasting = false;
+    public volatile String originalWebUrl = "https://www.google.com";
+    public com.mojang.renderpearl.api.textures.GpuTexture streamTexture;
+    public com.mojang.renderpearl.api.textures.GpuTextureView streamTextureView;
+
+    public com.mojang.renderpearl.api.textures.GpuTextureView getActiveTextureView() {
+        if (this.isStreamViewer && this.streamTextureView != null) {
+            return this.streamTextureView;
+        }
+        return (this.browser != null) ? this.browser.getTextureView() : null;
+    }
+
+    public boolean hasActiveTexture() {
+        return getActiveTextureView() != null;
+    }
     public float screenVolume = 1.0f;
     public float audioMaxDistance = 24.0f;
     public long lastWebClickAtMs = 0L;
@@ -193,6 +209,11 @@ public class SpatialScreen {
     }
 
     private void initBrowser() {
+        if (this.currentUrl != null && this.currentUrl.startsWith("spatialstream://")) {
+            this.isStreamViewer = true;
+            SpatialStreamManager.startReceiving(this, this.currentUrl);
+            return;
+        }
         SpatialWebClient.MCEF_INITIALIZATION.getFuture()
             .thenAccept(api -> Minecraft.getInstance().execute(() -> {
                 try {
@@ -220,6 +241,12 @@ public class SpatialScreen {
     }
 
     public String getCurrentUrl() {
+        if (this.isStreamBroadcasting && this.originalWebUrl != null) {
+            return this.originalWebUrl;
+        }
+        if (this.isStreamViewer || (this.currentUrl != null && this.currentUrl.startsWith("spatialstream://"))) {
+            return this.currentUrl != null ? this.currentUrl : "https://www.google.com";
+        }
         String live = SpatialBrowserKeyBridge.getUrl(browser);
         if (live != null && !live.isBlank()) {
             this.currentUrl = live;
@@ -252,6 +279,39 @@ public class SpatialScreen {
     public void loadUrl(String rawInput, boolean syncToServer) {
         String normalized = normalizeUrl(rawInput);
         if (normalized.isEmpty()) return;
+
+        if (normalized.startsWith("spatialstream://")) {
+            this.currentUrl = normalized;
+            this.lastSyncedUrl = normalized;
+            if (!this.isStreamBroadcasting) {
+                this.isStreamViewer = true;
+                if (this.browser != null) {
+                    try { this.browser.close(); } catch (Throwable ignored) {}
+                    this.browser = null;
+                }
+                SpatialStreamManager.startReceiving(this, normalized);
+            }
+            if (syncToServer && com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable() && canLocalPlayerModify()) {
+                com.example.spatialweb.network.SpatialClientNetworking.sendNavigateUrl(this.id, normalized);
+            }
+            return;
+        } else if (this.isStreamViewer) {
+            this.isStreamViewer = false;
+            SpatialStreamManager.stopReceiving(this);
+            if (this.browser == null) {
+                initBrowser();
+            }
+        }
+
+        if (this.isStreamBroadcasting) {
+            this.originalWebUrl = normalized;
+            if (this.browser != null) {
+                SpatialBrowserKeyBridge.loadUrl(this.browser, normalized);
+                this.lastSentAudioGain = -1.0f;
+            }
+            return;
+        }
+
         if (isSamePageOrVideo(this.currentUrl, normalized)) {
             this.currentUrl = normalized;
             this.lastSyncedUrl = normalized;
@@ -357,7 +417,7 @@ public class SpatialScreen {
         String trimmed = rawInput.trim();
         if (trimmed.isEmpty()) return "https://www.google.com";
         String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
-        if (lower.startsWith("http://") || lower.startsWith("https://")
+        if (lower.startsWith("spatialstream://") || lower.startsWith("http://") || lower.startsWith("https://")
             || lower.startsWith("file://") || lower.startsWith("about:")
             || lower.startsWith("data:")) {
             return trimmed;
@@ -1262,5 +1322,19 @@ public class SpatialScreen {
 
     public void close() {
         if (browser != null) browser.close();
+        if (isStreamBroadcasting) {
+            SpatialStreamManager.stopBroadcasting(this);
+        }
+        if (isStreamViewer) {
+            SpatialStreamManager.stopReceiving(this);
+        }
+        if (streamTextureView != null) {
+            try { streamTextureView.close(); } catch (Throwable ignored) {}
+            streamTextureView = null;
+        }
+        if (streamTexture != null) {
+            try { streamTexture.close(); } catch (Throwable ignored) {}
+            streamTexture = null;
+        }
     }
 }

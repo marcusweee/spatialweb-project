@@ -102,7 +102,7 @@ public final class SpatialWorldRenderer {
 
         for (SpatialScreen screen : SpatialManager.SCREENS) {
             if (currentDim != null && screen.dimension != null && !currentDim.equals(screen.dimension)) continue;
-            if (screen.browser == null || screen.browser.getTextureView() == null) continue;
+            if (!screen.hasActiveTexture()) continue;
             if (screen.screenLifeProgress <= 0.002f) continue;
             if (screen.minimizeProgress >= 0.999f) continue;
 
@@ -164,7 +164,7 @@ public final class SpatialWorldRenderer {
         // 2. Main textured browser quads (individual per-screen textures)
         for (SpatialScreen screen : SpatialManager.SCREENS) {
             if (currentDim != null && screen.dimension != null && !currentDim.equals(screen.dimension)) continue;
-            if (screen.browser == null || screen.browser.getTextureView() == null) continue;
+            if (!screen.hasActiveTexture()) continue;
             if (screen.screenLifeProgress <= 0.002f) continue;
             if (screen.minimizeProgress >= 0.999f) continue;
 
@@ -217,7 +217,7 @@ public final class SpatialWorldRenderer {
                 frameBuffers.add(vertexBuffer);
                 drawTextured(
                     dynamicTransform,
-                    screen.browser.getTextureView(),
+                    screen.getActiveTextureView(),
                     sampler,
                     vertexBuffer,
                     mesh.drawState().indexCount()
@@ -232,7 +232,7 @@ public final class SpatialWorldRenderer {
         );
         for (SpatialScreen screen : SpatialManager.SCREENS) {
             if (currentDim != null && screen.dimension != null && !currentDim.equals(screen.dimension)) continue;
-            if (screen.browser == null || screen.browser.getTextureView() == null) continue;
+            if (!screen.hasActiveTexture()) continue;
             if (screen.screenLifeProgress <= 0.002f) continue;
 
             float renderDistAlpha = computeRenderDistanceAlpha(screen, cameraPosition, maxRenderDist);

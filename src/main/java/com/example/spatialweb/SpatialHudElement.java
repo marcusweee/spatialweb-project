@@ -25,7 +25,7 @@ public final class SpatialHudElement implements HudElement {
         float screenHeight = graphics.guiHeight();
         var sampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
         for (SpatialScreen screen : SpatialManager.SCREENS) {
-            if (screen.browser == null || screen.browser.getTextureView() == null) continue;
+            if (!screen.hasActiveTexture()) continue;
             var right = screen.getRight();
             var up = screen.getUp();
             float halfWidth = screen.width / 2.0f;
@@ -71,7 +71,7 @@ public final class SpatialHudElement implements HudElement {
 
             graphics.guiRenderState.addGuiElement(new SpatialQuadRenderState(
                 RenderPipelines.GUI_TEXTURED,
-                TextureSetup.singleTexture(screen.browser.getTextureView(), sampler),
+                TextureSetup.singleTexture(screen.getActiveTextureView(), sampler),
                 projectedX, projectedY, visibleCells, gridSize
             ));
         }

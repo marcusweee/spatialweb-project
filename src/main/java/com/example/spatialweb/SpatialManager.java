@@ -229,7 +229,9 @@ public class SpatialManager {
 
         if (currentHit != null && currentHit.zone() == SpatialScreen.HitZone.WEB) {
             SpatialScreen s = currentHit.screen();
-            s.moveMouseIfChanged(s.toBrowserX(currentHit.u()), s.toBrowserY(currentHit.v()));
+            if (!s.isStreamViewer && s.browser != null) {
+                s.moveMouseIfChanged(s.toBrowserX(currentHit.u()), s.toBrowserY(currentHit.v()));
+            }
         } else if (currentHit != null && client.player != null) {
             SpatialScreen s = currentHit.screen();
             if (currentHit.zone() == SpatialScreen.HitZone.LOCK_BUTTON) {
@@ -332,11 +334,12 @@ public class SpatialManager {
         int bx = screen.toBrowserX(currentHit.u());
         int by = screen.toBrowserY(currentHit.v());
 
+        Minecraft client = Minecraft.getInstance();
+
         if (action == InputConstants.PRESS) {
             if (button == InputConstants.MOUSE_BUTTON_LEFT) {
                 if (zone == SpatialScreen.HitZone.LOCK_BUTTON) {
                     unfocusKeyboard(true);
-                    Minecraft client = Minecraft.getInstance();
                     if (!screen.canLocalPlayerLock()) {
                         if (client.player != null) {
                             client.player.playSound(net.minecraft.sounds.SoundEvents.CHEST_LOCKED, 1.0f, 1.0f);
@@ -369,7 +372,6 @@ public class SpatialManager {
                     return true;
                 } else if (zone == SpatialScreen.HitZone.MINIMIZE_BAR) {
                     unfocusKeyboard(true);
-                    Minecraft client = Minecraft.getInstance();
                     if (!screen.canLocalPlayerModify()) {
                         notifyLocked(client, screen);
                         return true;
@@ -381,7 +383,6 @@ public class SpatialManager {
                     return true;
                 } else if (zone == SpatialScreen.HitZone.FOLLOW_BUTTON) {
                     unfocusKeyboard(true);
-                    Minecraft client = Minecraft.getInstance();
                     if (!screen.canLocalPlayerModify()) {
                         notifyLocked(client, screen);
                         return true;
@@ -408,7 +409,6 @@ public class SpatialManager {
                     return true;
                 } else if (zone == SpatialScreen.HitZone.TOP_BAR) {
                     unfocusKeyboard(true);
-                    Minecraft client = Minecraft.getInstance();
                     if (!screen.canLocalPlayerModify()) {
                         notifyLocked(client, screen);
                         return true;
@@ -421,7 +421,6 @@ public class SpatialManager {
                     return true;
                 } else if (zone.name().startsWith("CORNER_")) {
                     unfocusKeyboard(true);
-                    Minecraft client = Minecraft.getInstance();
                     if (!screen.canLocalPlayerModify()) {
                         notifyLocked(client, screen);
                         return true;
@@ -430,16 +429,26 @@ public class SpatialManager {
                     screen.beginResize(zone, hitPoint);
                     activeManipulatedScreen = screen;
                     return true;
-                } else if (zone == SpatialScreen.HitZone.WEB && screen.browser != null) {
-                    if (!screen.canLocalPlayerInteract()) {
-                        notifyLocked(Minecraft.getInstance(), screen);
+                } else if (zone == SpatialScreen.HitZone.WEB) {
+                    if (screen.isStreamViewer) {
+                        if (client.player != null) {
+                            client.player.playSound(net.minecraft.sounds.SoundEvents.NOTE_BLOCK_BASS.value(), 0.8f, 1.2f);
+                            client.player.sendOverlayMessage(
+                                net.minecraft.network.chat.Component.literal("§e[SpatialWeb] §fLive Stream View-Only §7(Broadcast by " + screen.getOwnerName() + ")")
+                            );
+                        }
                         return true;
                     }
-                    handleWebClick(screen, bx, by, buttonInfo);
-                    return true;
+                    if (screen.browser != null) {
+                        if (!screen.canLocalPlayerInteract()) {
+                            notifyLocked(client, screen);
+                            return true;
+                        }
+                        handleWebClick(screen, bx, by, buttonInfo);
+                        return true;
+                    }
                 }
             } else if (button == InputConstants.MOUSE_BUTTON_RIGHT) {
-                Minecraft client = Minecraft.getInstance();
                 boolean shiftHeld = (buttonInfo.modifiers() & InputConstants.MOD_SHIFT) != 0
                     || (client.player != null && client.player.isShiftKeyDown());
                 if (shiftHeld) {
@@ -522,13 +531,24 @@ public class SpatialManager {
                         rightClickTriggeredCycle = false;
                     }
                     return true;
-                } else if (zone == SpatialScreen.HitZone.WEB && screen.browser != null) {
-                    if (!screen.canLocalPlayerInteract()) {
-                        notifyLocked(client, screen);
+                } else if (zone == SpatialScreen.HitZone.WEB) {
+                    if (screen.isStreamViewer) {
+                        if (client.player != null) {
+                            client.player.playSound(net.minecraft.sounds.SoundEvents.NOTE_BLOCK_BASS.value(), 0.8f, 1.2f);
+                            client.player.sendOverlayMessage(
+                                net.minecraft.network.chat.Component.literal("§e[SpatialWeb] §fLive Stream View-Only §7(Broadcast by " + screen.getOwnerName() + ")")
+                            );
+                        }
                         return true;
                     }
-                    handleWebClick(screen, bx, by, buttonInfo);
-                    return true;
+                    if (screen.browser != null) {
+                        if (!screen.canLocalPlayerInteract()) {
+                            notifyLocked(client, screen);
+                            return true;
+                        }
+                        handleWebClick(screen, bx, by, buttonInfo);
+                        return true;
+                    }
                 }
             }
         } else if (action == InputConstants.RELEASE && zone == SpatialScreen.HitZone.WEB && screen.browser != null) {
@@ -586,6 +606,11 @@ public class SpatialManager {
         if (cefBrowser == null || url == null || url.isBlank() || "about:blank".equalsIgnoreCase(url)) return;
         for (SpatialScreen screen : SCREENS) {
             if (screen.browser == cefBrowser) {
+                if (screen.isStreamBroadcasting) {
+                    screen.originalWebUrl = url;
+                    return;
+                }
+
                 // If this URL matches what the remote server just ordered us to load, consume and do NOT echo back!
                 if (SpatialScreen.isSamePageOrVideo(screen.lastRemoteNavigatedUrl, url)) {
                     screen.currentUrl = url;
@@ -634,6 +659,7 @@ public class SpatialManager {
         if (cefBrowser == null || data == null) return;
         for (SpatialScreen screen : SCREENS) {
             if (screen.browser == cefBrowser) {
+                if (screen.isStreamBroadcasting) return;
                 if (!screen.canLocalPlayerModify()) return;
                 com.example.spatialweb.network.SpatialClientNetworking.sendMediaSync(screen.getId(), data);
                 return;
@@ -643,7 +669,7 @@ public class SpatialManager {
 
     public static void syncMediaFromServer(java.util.UUID id, String data) {
         for (SpatialScreen s : SCREENS) {
-            if (s.id.equals(id) && s.browser != null) {
+            if (s.id.equals(id) && s.browser != null && !s.isStreamViewer) {
                 try {
                     String[] parts = data.split(":");
                     if (parts.length >= 3) {
@@ -682,7 +708,7 @@ public class SpatialManager {
             return true;
         }
 
-        if (currentHit.zone() == SpatialScreen.HitZone.WEB && screen.browser != null) {
+        if (currentHit.zone() == SpatialScreen.HitZone.WEB && screen.browser != null && !screen.isStreamViewer) {
             int bx = screen.toBrowserX(currentHit.u());
             int by = screen.toBrowserY(currentHit.v());
             screen.browser.onMouseScrolled(bx, by, verticalAmount);

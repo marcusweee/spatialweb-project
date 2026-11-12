@@ -6,7 +6,8 @@
   "client": [
     "MouseHandlerMixin",
     "KeyboardHandlerMixin",
-    "MinecraftMixin"
+    "MinecraftMixin",
+    "MCEFBrowserImplMixin"
   ],
   "injectors": {
     "defaultRequire": 1
