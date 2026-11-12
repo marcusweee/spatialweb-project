@@ -466,15 +466,18 @@ public final class SpatialStreamManager {
                 scanline[lineStart] = 0; // Filter: None
                 int di = lineStart + 1;
                 int srcRow = (y * scale) * width * 4;
-                for (int x = 0; x < outW; x++) {
-                    int si = srcRow + (x * scale) * 4;
-                    // CEF buffer in memory has BGRA order (si=B, si+1=G, si+2=R, si+3=A).
-                    // Convert to standard PNG RGBA format:
-                    scanline[di]     = rawBytes[si + 2]; // R
-                    scanline[di + 1] = rawBytes[si + 1]; // G
-                    scanline[di + 2] = rawBytes[si];     // B
-                    scanline[di + 3] = rawBytes[si + 3]; // A
-                    di += 4;
+                if (scale == 1) {
+                    // Buffer is already standard RGBA (pre-converted by MCEF)
+                    System.arraycopy(rawBytes, srcRow, scanline, di, rowBytes);
+                } else {
+                    for (int x = 0; x < outW; x++) {
+                        int si = srcRow + (x * scale) * 4;
+                        scanline[di]     = rawBytes[si];     // R
+                        scanline[di + 1] = rawBytes[si + 1]; // G
+                        scanline[di + 2] = rawBytes[si + 2]; // B
+                        scanline[di + 3] = rawBytes[si + 3]; // A
+                        di += 4;
+                    }
                 }
             }
 
