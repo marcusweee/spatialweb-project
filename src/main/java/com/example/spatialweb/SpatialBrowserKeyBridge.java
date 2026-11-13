@@ -239,6 +239,62 @@ public final class SpatialBrowserKeyBridge {
         })();
         """;
 
+    private static final String WALLPAPER_MODE_JS = """
+        (() => {
+          const applyWallpaper = () => {
+            try {
+              const ct = (document.contentType || '').toLowerCase();
+              if (!ct.startsWith('image/')) return;
+              const imgs = document.images;
+              if (!imgs || imgs.length !== 1) return;
+              if (document.body && document.body.children.length > 2) return;
+
+              let style = document.getElementById('__spatial_wallpaper_style');
+              if (!style) {
+                style = document.createElement('style');
+                style.id = '__spatial_wallpaper_style';
+                style.textContent = `
+                  html, body {
+                    margin: 0 !important;
+                    padding: 0 !important;
+                    width: 100vw !important;
+                    height: 100vh !important;
+                    overflow: hidden !important;
+                    background: #000 !important;
+                    user-select: none !important;
+                    -webkit-user-select: none !important;
+                  }
+                  img {
+                    position: fixed !important;
+                    inset: 0 !important;
+                    width: 100vw !important;
+                    height: 100vh !important;
+                    max-width: none !important;
+                    max-height: none !important;
+                    object-fit: cover !important;
+                    object-position: center center !important;
+                    margin: 0 !important;
+                    padding: 0 !important;
+                    border: none !important;
+                    background: transparent !important;
+                    cursor: default !important;
+                    pointer-events: none !important;
+                  }
+                `;
+                (document.head || document.documentElement).appendChild(style);
+              }
+              imgs[0].style.pointerEvents = 'none';
+            } catch (e) {}
+          };
+
+          if (document.readyState === 'loading') {
+            window.addEventListener('DOMContentLoaded', applyWallpaper, { once: true });
+          } else {
+            applyWallpaper();
+          }
+        })();
+        """;
+
     private static final String SPATIAL_AUDIO_INIT_JS = """
         (() => {
           if (window.__spatialAudioInstalled) return;
@@ -986,6 +1042,7 @@ public final class SpatialBrowserKeyBridge {
                                     executeJsMethod = exec;
                                 }
                                 exec.invoke(frame, getStreamingCompatJs(), "spatialweb://streaming-compat", 0);
+                                exec.invoke(frame, WALLPAPER_MODE_JS, "spatialweb://wallpaper-mode", 0);
                                 if ("onLoadEnd".equals(name)) {
                                     exec.invoke(frame, SPATIAL_AUDIO_INIT_JS, "spatialweb://spatial-audio-init", 0);
                                 }
