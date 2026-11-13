@@ -12,6 +12,7 @@ base {
 
 repositories {
     maven { url = uri('https://maven.dimaskama.net/releases') }
+    maven { url = uri('https://maven.maxhenkel.de/repository/public') }
     exclusiveContent {
         forRepository {
             maven { url = "https://api.modrinth.com/maven" }
@@ -28,6 +29,7 @@ dependencies {
     implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
     implementation files("libs/mcef-modern-0.3.3+mc26.3.jcef146.0.10.jar")
     compileOnly files("libs/jcef-api-jcef-d3de827+cef-146.0.10+g8219561+chromium-146.0.7680.179.jar", "libs/jcefmaven-146.0.10.jar")
+    compileOnly "de.maxhenkel.voicechat:voicechat-api:2.5.0"
 }
 
 processResources {

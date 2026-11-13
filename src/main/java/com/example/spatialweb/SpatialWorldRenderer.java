@@ -77,6 +77,7 @@ public final class SpatialWorldRenderer {
     }
 
     private static void render(LevelRenderContext context) {
+        if (SpatialVoiceCamBridge.isCapturingCam) return;
         Minecraft client = Minecraft.getInstance();
         if (client.level == null || client.player == null || SpatialManager.SCREENS.isEmpty()) return;
 

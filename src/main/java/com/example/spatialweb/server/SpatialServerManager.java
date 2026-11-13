@@ -13,9 +13,11 @@ import net.fabricmc.fabric.api.networking.v1.ClientboundPlayChannelEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.players.NameAndId;
 import net.minecraft.world.level.storage.LevelResource;
+import net.minecraft.world.phys.Vec3;
 
 import java.io.Reader;
 import java.io.Writer;
@@ -26,6 +28,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public class SpatialServerManager {
     private static final Map<UUID, ServerSpatialScreen> SCREENS = new ConcurrentHashMap<>();
+    private static final Map<UUID, List<int[]>> FORCED_CAM_CHUNKS = new ConcurrentHashMap<>();
     private static final Set<UUID> SYNCED_PLAYERS = ConcurrentHashMap.newKeySet();
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static MinecraftServer activeServer = null;
@@ -37,6 +40,7 @@ public class SpatialServerManager {
         });
 
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            clearAllForcedCamChunks(server);
             saveScreens(server);
             SCREENS.clear();
             SYNCED_PLAYERS.clear();
@@ -49,7 +53,16 @@ public class SpatialServerManager {
         });
 
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
-            SYNCED_PLAYERS.remove(handler.getPlayer().getUUID());
+            UUID dcUuid = handler.getPlayer().getUUID();
+            SYNCED_PLAYERS.remove(dcUuid);
+            for (ServerSpatialScreen s : SCREENS.values()) {
+                if (dcUuid.equals(s.voiceSubscriberUuid)) {
+                    s.voiceMicNearby = false;
+                    s.voiceCamEnabled = false;
+                    s.voiceSubscriberUuid = null;
+                    updateScreenCamChunks(server, s, false);
+                }
+            }
         });
 
         ClientboundPlayChannelEvents.REGISTER.register((handler, sender, server, channels) -> {
@@ -445,7 +458,123 @@ public class SpatialServerManager {
                 broadcastToDimension(server, dim, s2c, player);
                 saveScreensThrottled(server);
             }
+            case VOICE_DEVICE_STATE -> {
+                if (payload.screenId() == null) return;
+                ServerSpatialScreen screen = SCREENS.get(payload.screenId());
+                if (screen == null) return;
+                if (!isOwnerOrOp(player, screen.ownerUuid)) return;
+                screen.voiceMicNearby = payload.flag();
+                screen.voiceAudioMaxDist = payload.width() > 1.0f ? payload.width() : 24.0f;
+                screen.voiceCamEnabled = payload.height() > 0.5f;
+                screen.voiceSubscriberUuid = (screen.voiceMicNearby || screen.voiceCamEnabled) ? player.getUUID() : null;
+                updateScreenCamChunks(server, screen, screen.voiceCamEnabled);
+            }
         }
+    }
+
+    public static void onServerVoicePacket(ServerPlayer speaker, byte[] opusData) {
+        MinecraftServer server = activeServer;
+        if (server == null || speaker == null || opusData == null || opusData.length == 0) return;
+        String speakerDim = speaker.level().dimension().identifier().toString();
+        Vec3 speakerEye = speaker.getEyePosition();
+        UUID speakerId = speaker.getUUID();
+        String b64 = null;
+
+        for (ServerSpatialScreen s : SCREENS.values()) {
+            if (!s.voiceMicNearby || s.voiceSubscriberUuid == null) continue;
+            if (!speakerDim.equals(s.dimension)) continue;
+            if (speakerId.equals(s.voiceSubscriberUuid)) continue;
+
+            double dx = speakerEye.x - s.x;
+            double dy = speakerEye.y - s.y;
+            double dz = speakerEye.z - s.z;
+            double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+            float maxDist = Math.max(3.0f, s.voiceAudioMaxDist);
+            float refDist = Math.min(1.8f, maxDist * 0.25f);
+            if (dist >= maxDist) continue;
+
+            float gain;
+            if (dist <= refDist) {
+                gain = 1.0f;
+            } else {
+                float norm = (float) ((dist - refDist) / (maxDist - refDist));
+                float inv = 1.0f - norm;
+                float quad = inv * inv;
+                gain = quad * (float) Math.sqrt(quad);
+            }
+            if (gain <= 0.015f) continue;
+
+            ServerPlayer subscriber = server.getPlayerList().getPlayer(s.voiceSubscriberUuid);
+            if (subscriber == null || !ServerPlayNetworking.canSend(subscriber, SpatialS2CPayload.TYPE)) continue;
+
+            if (b64 == null) {
+                b64 = Base64.getEncoder().encodeToString(opusData);
+            }
+            SpatialS2CPayload relay = new SpatialS2CPayload(
+                SpatialS2CPayload.Action.VOICE_RELAY_OPUS,
+                false,
+                b64 + "|" + gain,
+                speakerId,
+                null,
+                null
+            );
+            server.execute(() -> {
+                if (ServerPlayNetworking.canSend(subscriber, SpatialS2CPayload.TYPE)) {
+                    ServerPlayNetworking.send(subscriber, relay);
+                }
+            });
+        }
+    }
+
+    private static void updateScreenCamChunks(MinecraftServer server, ServerSpatialScreen screen, boolean enable) {
+        if (server == null || screen == null) return;
+        ServerLevel targetLevel = null;
+        for (ServerLevel lvl : server.getAllLevels()) {
+            if (lvl.dimension().identifier().toString().equals(screen.dimension)) {
+                targetLevel = lvl;
+                break;
+            }
+        }
+        if (targetLevel == null) return;
+
+        List<int[]> prev = FORCED_CAM_CHUNKS.remove(screen.id);
+        if (prev != null) {
+            for (int[] c : prev) {
+                targetLevel.setChunkForced(c[0], c[1], false);
+            }
+        }
+        if (!enable) return;
+
+        int centerCx = (int) Math.floor(screen.x) >> 4;
+        int centerCz = (int) Math.floor(screen.z) >> 4;
+        List<int[]> forced = new ArrayList<>(9);
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                int cx = centerCx + dx;
+                int cz = centerCz + dz;
+                targetLevel.setChunkForced(cx, cz, true);
+                forced.add(new int[]{cx, cz});
+            }
+        }
+        FORCED_CAM_CHUNKS.put(screen.id, forced);
+    }
+
+    private static void clearAllForcedCamChunks(MinecraftServer server) {
+        if (server == null || FORCED_CAM_CHUNKS.isEmpty()) return;
+        for (Map.Entry<UUID, List<int[]>> entry : FORCED_CAM_CHUNKS.entrySet()) {
+            ServerSpatialScreen screen = SCREENS.get(entry.getKey());
+            if (screen == null) continue;
+            for (ServerLevel lvl : server.getAllLevels()) {
+                if (lvl.dimension().identifier().toString().equals(screen.dimension)) {
+                    for (int[] c : entry.getValue()) {
+                        lvl.setChunkForced(c[0], c[1], false);
+                    }
+                    break;
+                }
+            }
+        }
+        FORCED_CAM_CHUNKS.clear();
     }
 
     public static void broadcastToDimension(
@@ -523,6 +652,9 @@ public class SpatialServerManager {
                         if (elem.isJsonObject()) {
                             ServerSpatialScreen s = ServerSpatialScreen.fromJson(elem.getAsJsonObject());
                             if (s != null) {
+                                if (s.url != null && s.url.startsWith("spatialstream://")) {
+                                    s.url = "https://www.google.com";
+                                }
                                 SCREENS.put(s.id, s);
                             }
                         }

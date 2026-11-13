@@ -29,7 +29,8 @@ public class SpatialScreenSettingsScreen extends Screen {
     public enum SettingsTab {
         WEB("Web & Stream"),
         APPEARANCE("Appearance"),
-        CONTROLS("Controls & Audio");
+        CONTROLS("Controls & Audio"),
+        MEET("Meet");
 
         public final String displayName;
         SettingsTab(String displayName) {
@@ -234,10 +235,11 @@ public class SpatialScreenSettingsScreen extends Screen {
 
         int tabY = this.panelY + 18;
         int tabGap = 3;
-        int tabW = (this.panelW - 16 - tabGap * 2) / 3;
+        int tabCount = SettingsTab.values().length;
+        int tabW = (this.panelW - 16 - tabGap * (tabCount - 1)) / tabCount;
 
         // Top Category Tab Buttons
-        for (int i = 0; i < SettingsTab.values().length; i++) {
+        for (int i = 0; i < tabCount; i++) {
             SettingsTab tab = SettingsTab.values()[i];
             int tx = this.panelX + 8 + i * (tabW + tabGap);
             boolean isSel = (tab == activeTab);
@@ -245,6 +247,7 @@ public class SpatialScreenSettingsScreen extends Screen {
                 case WEB -> "🌐 ";
                 case APPEARANCE -> "🎨 ";
                 case CONTROLS -> "📐 ";
+                case MEET -> "📹 ";
             };
             Component label = Component.literal((isSel ? "§b§l" : "§7") + prefix + tab.displayName);
             this.addRenderableWidget(
@@ -261,6 +264,7 @@ public class SpatialScreenSettingsScreen extends Screen {
             case WEB -> initWebTab();
             case APPEARANCE -> initAppearanceTab();
             case CONTROLS -> initControlsTab();
+            case MEET -> initMeetTab();
         }
 
         // Bottom Action Bar: Lock & Done buttons
@@ -622,6 +626,19 @@ public class SpatialScreenSettingsScreen extends Screen {
         ).bounds(innerX + rotLabelW + rotBoxW + 4, rotSectionY, rotPresetW, 16).build();
         this.addRenderableWidget(this.rotStepPresetBtn);
 
+        this.addRenderableWidget(
+            Button.builder(
+                Component.literal("Reset Rot (0,0,0)"),
+                btn -> {
+                    this.targetScreen.resetRotation();
+                    Minecraft mc = Minecraft.getInstance();
+                    if (mc.player != null) {
+                        mc.player.playSound(net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK.value(), 1.0f, 1.2f);
+                    }
+                }
+            ).bounds(innerX + rotLabelW + rotBoxW + 4 + rotPresetW + 6, rotSectionY, 96, 16).build()
+        );
+
         // 3. Grid Snapping Controls
         int gridSectionY = rotSectionY + 34;
         int gridToggleW = 86;
@@ -676,6 +693,91 @@ public class SpatialScreenSettingsScreen extends Screen {
             }
         ).bounds(innerX + gridToggleW + 4 + gridBoxW + 4, gridSectionY, gridPresetW, 16).build();
         this.addRenderableWidget(this.gridSizePresetBtn);
+    }
+
+    private void initMeetTab() {
+        int innerX = this.panelX + 12;
+        int innerW = this.panelW - 24;
+        int row1Y = this.panelY + 54;
+        int halfW = (innerW - 4) / 2;
+        boolean canEdit = !this.targetScreen.isStreamViewer && this.targetScreen.canLocalPlayerModify();
+
+        // 1. Virtual Mic & Virtual Cam toggles
+        boolean vcAvailable = VoicechatVirtualMicPlugin.isAvailable();
+        Component micLabel = Component.literal(
+            vcAvailable
+                ? ("§b🎙 Mic: §f" + this.targetScreen.voiceMicMode.label)
+                : "§7🎙 Mic: (No VoiceChat)"
+        );
+        Button micBtn = Button.builder(micLabel, btn -> {
+            if (!canEdit || !VoicechatVirtualMicPlugin.isAvailable()) return;
+            SpatialScreen.VoiceMicMode nextMode = this.targetScreen.voiceMicMode.next();
+            SpatialVoiceMicBridge.setScreenVoiceMicMode(this.targetScreen, nextMode);
+            btn.setMessage(Component.literal("§b🎙 Mic: §f" + nextMode.label));
+        }).bounds(innerX, row1Y, halfW, 18).build();
+        micBtn.active = canEdit && vcAvailable;
+        this.addRenderableWidget(micBtn);
+
+        Component camLabel = Component.literal(
+            this.targetScreen.voiceCamEnabled ? "§a📷 Cam: §fON" : "§7📷 Cam: §fOFF"
+        );
+        Button camBtn = Button.builder(camLabel, btn -> {
+            if (!canEdit) return;
+            boolean nextCam = !this.targetScreen.voiceCamEnabled;
+            SpatialVoiceCamBridge.setScreenVoiceCamEnabled(this.targetScreen, nextCam);
+            btn.setMessage(Component.literal(nextCam ? "§a📷 Cam: §fON" : "§7📷 Cam: §fOFF"));
+        }).bounds(innerX + halfW + 4, row1Y, innerW - 4 - halfW, 18).build();
+        camBtn.active = canEdit;
+        this.addRenderableWidget(camBtn);
+
+        // 2. Camera Quality: Resolution (360p / 720p / 1080p) & FPS (15 / 30 / 60)
+        int row2Y = row1Y + 46;
+        Button resBtn = Button.builder(
+            Component.literal("§e🖥 Res: §f" + this.targetScreen.camResolution.label + " §7(" + this.targetScreen.camResolution.width + "x" + this.targetScreen.camResolution.height + ")"),
+            btn -> {
+                if (!canEdit) return;
+                SpatialScreen.CamResolution nextRes = this.targetScreen.camResolution.next();
+                this.targetScreen.camResolution = nextRes;
+                btn.setMessage(Component.literal("§e🖥 Res: §f" + nextRes.label + " §7(" + nextRes.width + "x" + nextRes.height + ")"));
+            }
+        ).bounds(innerX, row2Y, halfW, 18).build();
+        resBtn.active = canEdit;
+        this.addRenderableWidget(resBtn);
+
+        Button fpsBtn = Button.builder(
+            Component.literal("§e⚡ FPS: §f" + this.targetScreen.camFps.fps),
+            btn -> {
+                if (!canEdit) return;
+                SpatialScreen.CamFps nextFps = this.targetScreen.camFps.next();
+                this.targetScreen.camFps = nextFps;
+                SpatialVoiceCamBridge.updateScreenCamFps(this.targetScreen);
+                btn.setMessage(Component.literal("§e⚡ FPS: §f" + nextFps.fps));
+            }
+        ).bounds(innerX + halfW + 4, row2Y, innerW - 4 - halfW, 18).build();
+        fpsBtn.active = canEdit;
+        this.addRenderableWidget(fpsBtn);
+
+        // 3. Camera Chunk / View Distance Slider (2..16 chunks)
+        int row3Y = row2Y + 24;
+        double initialChunkNorm = Math.clamp((this.targetScreen.camViewChunks - 2.0) / 14.0, 0.0, 1.0);
+        AbstractSliderButton viewDistSlider = new AbstractSliderButton(
+            innerX, row3Y, innerW, 18,
+            Component.literal("Cam View Distance: " + this.targetScreen.camViewChunks + " chunks"),
+            initialChunkNorm
+        ) {
+            @Override
+            protected void updateMessage() {
+                int chunks = (int) Math.round(2.0 + this.value * 14.0);
+                setMessage(Component.literal("Cam View Distance: " + chunks + " chunks"));
+            }
+
+            @Override
+            protected void applyValue() {
+                targetScreen.camViewChunks = Math.clamp((int) Math.round(2.0 + this.value * 14.0), 2, 16);
+            }
+        };
+        viewDistSlider.active = canEdit;
+        this.addRenderableWidget(viewDistSlider);
     }
 
     private void initBottomBar() {
@@ -1217,6 +1319,14 @@ public class SpatialScreenSettingsScreen extends Screen {
             int gridY = rotY + 34;
             graphics.text(this.font, "Block Grid Alignment:", contentX, gridY - 9, 0xFFD0D8E4, false);
             graphics.text(this.font, "§7Snaps screen position neatly to block grid subdivisions.", contentX, gridY + 19, 0xFF94A3B8, false);
+        } else if (activeTab == SettingsTab.MEET) {
+            int row1Y = this.panelY + 54;
+            graphics.text(this.font, "Google Meet Virtual Devices:", contentX, row1Y - 10, 0xFFD0D8E4, false);
+            graphics.text(this.font, "§7Pick 'Simple Voice Chat (In-Game)' & 'SpatialWeb Screen Cam' in Meet.", contentX, row1Y + 21, 0xFF94A3B8, false);
+
+            int row2Y = row1Y + 46;
+            graphics.text(this.font, "Camera Quality & View Distance:", contentX, row2Y - 10, 0xFFD0D8E4, false);
+            graphics.text(this.font, "§7Renders only when players are in front of screen; black screen otherwise.", contentX, row2Y + 45, 0xFF94A3B8, false);
         }
     }
 

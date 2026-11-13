@@ -10,21 +10,17 @@ import sun.misc.Unsafe;
 
 import java.awt.Component;
 import java.awt.event.InputEvent;
-import java.io.File;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.net.URI;
-import java.nio.file.Files;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Locale;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 public final class SpatialBrowserKeyBridge {
     public static final String CHROME_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
+    private static final java.util.concurrent.atomic.AtomicLong LAST_RENDER_CRASH_MS = new java.util.concurrent.atomic.AtomicLong(0L);
+    private static final java.util.concurrent.atomic.AtomicInteger RENDER_CRASH_BURST = new java.util.concurrent.atomic.AtomicInteger(0);
 
     private static final Component DUMMY_COMPONENT = new Component() {};
     private static final Unsafe UNSAFE;
@@ -34,8 +30,6 @@ public final class SpatialBrowserKeyBridge {
     private static volatile Method getMainFrameMethod;
     private static volatile Method executeJsMethod;
     private static volatile Method browserExecuteJsMethod;
-    private static volatile Method getFrameIdsMethod;
-    private static volatile Method getFrameByIdMethod;
     private static volatile boolean cefAppConfigured = false;
     private static volatile boolean displayHandlerRegistered = false;
 
@@ -102,11 +96,38 @@ public final class SpatialBrowserKeyBridge {
 
     private static final String STREAMING_COMPAT_JS = """
         (() => {
+          if (window.location && window.location.protocol === 'about:') return;
           if (window.__spatialStreamingCompat) return;
           window.__spatialStreamingCompat = true;
 
           try {
             Object.defineProperty(navigator, 'webdriver', { get: () => false, configurable: true });
+          } catch (e) {}
+          try {
+            if (navigator.userAgentData && Array.isArray(navigator.userAgentData.brands)) {
+              const hasChrome = navigator.userAgentData.brands.some(b => b && b.brand === 'Google Chrome');
+              if (!hasChrome) {
+                const origUad = navigator.userAgentData;
+                const patchedBrands = [
+                  { brand: 'Not(A:Brand', version: '8' },
+                  { brand: 'Chromium', version: '146' },
+                  { brand: 'Google Chrome', version: '146' }
+                ];
+                const fakeUad = {
+                  brands: patchedBrands,
+                  mobile: false,
+                  platform: 'Windows',
+                  getHighEntropyValues: (hints) => origUad.getHighEntropyValues(hints).then(v => ({
+                    ...v,
+                    brands: patchedBrands,
+                    fullVersionList: patchedBrands.map(b => ({ ...b, version: b.version + '.0.0.0' })),
+                    platform: 'Windows'
+                  })),
+                  toJSON: () => ({ brands: patchedBrands, mobile: false, platform: 'Windows' })
+                };
+                Object.defineProperty(navigator, 'userAgentData', { get: () => fakeUad, configurable: true });
+              }
+            }
           } catch (e) {}
           try {
             if (!navigator.languages || navigator.languages.length === 0) {
@@ -117,6 +138,11 @@ public final class SpatialBrowserKeyBridge {
             if (!window.chrome) {
               window.chrome = { runtime: {}, app: { isInstalled: false } };
             }
+          } catch (e) {}
+          try {
+            // Prevent YouTube/web apps from probing WebGPU (navigator.gpu.requestAdapter) in CEF OSR,
+            // which can trigger Dawn/SkiaGraphite renderer crashes on Windows.
+            Object.defineProperty(navigator, 'gpu', { get: () => undefined, configurable: true });
           } catch (e) {}
 
           try {
@@ -129,10 +155,74 @@ public final class SpatialBrowserKeyBridge {
             };
           } catch (e) {}
 
-          // 1. YouTube & Web Video Instant Ad Fast-Forward & Skip
+          // 1. YouTube & Web Video Instant Ad Fast-Forward & Skip + Home Hover Preview Crash Guard
+          const installYtHoverPreviewGuard = () => {
+            try {
+              if (!window.location || !window.location.hostname || !window.location.hostname.includes('youtube.com')) return;
+              if (document.getElementById('__spatial_yt_preview_guard')) return;
+              const root = document.head || document.documentElement;
+              if (!root) return;
+              const st = document.createElement('style');
+              st.id = '__spatial_yt_preview_guard';
+              st.textContent = 'ytd-video-preview, #video-preview, ytd-thumbnail-overlay-inline-playback-renderer { display: none !important; pointer-events: none !important; }';
+              root.appendChild(st);
+            } catch (e) {}
+          };
+          installYtHoverPreviewGuard();
+
+          // Hard block of YouTube inline hover playback (home feed / search results thumbnails).
+          // Hovering a thumbnail spins up a second, muted inline player which crashes the CEF renderer.
+          try {
+            if (window.location && window.location.hostname && window.location.hostname.includes('youtube.com') && !window.__spatialYtInlineBlock) {
+              window.__spatialYtInlineBlock = true;
+              const PREVIEW_SEL = 'ytd-video-preview, #video-preview, #inline-preview-player, ytd-thumbnail, a#thumbnail, ytd-rich-grid-media, ytd-rich-item-renderer, ytd-video-renderer, ytd-compact-video-renderer, ytd-grid-video-renderer, ytd-playlist-renderer, yt-lockup-view-model, ytm-shorts-lockup-view-model, ytd-reel-item-renderer';
+              const isInWatchPlayer = (el) => {
+                try { return !!(el && el.closest && el.closest('#movie_player, #shorts-player, ytd-shorts')); } catch (e) { return false; }
+              };
+              const isPreviewTarget = (t) => {
+                try {
+                  if (!t || t.nodeType !== 1 || !t.closest) return false;
+                  if (isInWatchPlayer(t)) return false;
+                  return !!t.closest(PREVIEW_SEL);
+                } catch (e) { return false; }
+              };
+              const hoverTypes = ['mouseover', 'mouseenter', 'mousemove', 'mouseout', 'mouseleave', 'pointerover', 'pointerenter', 'pointermove', 'pointerout', 'pointerleave'];
+              for (const type of hoverTypes) {
+                window.addEventListener(type, (ev) => {
+                  if (isPreviewTarget(ev.target)) {
+                    ev.stopImmediatePropagation();
+                  }
+                }, true);
+              }
+              const isPreviewMedia = (el) => {
+                try {
+                  if (!el || !el.closest) return false;
+                  if (el.closest('#inline-preview-player, ytd-video-preview, #video-preview')) return true;
+                  const player = el.closest('.html5-video-player');
+                  if (player && player.id && player.id !== 'movie_player' && player.id !== 'shorts-player') return true;
+                  return false;
+                } catch (e) { return false; }
+              };
+              const origPause = HTMLMediaElement.prototype.pause;
+              const origPlay = HTMLMediaElement.prototype.play;
+              HTMLMediaElement.prototype.play = function(...a) {
+                if (isPreviewMedia(this)) {
+                  try { origPause.call(this); } catch (e) {}
+                  return Promise.reject(new DOMException('Inline preview blocked', 'NotAllowedError'));
+                }
+                return origPlay.apply(this, a);
+              };
+            }
+          } catch (e) {}
+
           setInterval(() => {
             try {
               if (!window.location || !window.location.hostname || !window.location.hostname.includes('youtube.com')) return;
+              installYtHoverPreviewGuard();
+              const previewVids = document.querySelectorAll('ytd-video-preview video, #video-preview video, #inline-preview-player video');
+              for (let i = 0; i < previewVids.length; i++) {
+                try { if (!previewVids[i].paused) previewVids[i].pause(); } catch (e) {}
+              }
               const ad = document.querySelector('.ad-showing, .ad-interrupting');
               const v = document.querySelector('video');
               if (ad && v) {
@@ -327,10 +417,12 @@ public final class SpatialBrowserKeyBridge {
                 this.__spatialSiteVol = clamped;
                 mediaSet.add(this);
                 const activeWebAudio = this.__spatialPannerConnected && sharedCtx && sharedCtx.state === 'running' && !this.mediaKeys && !this.__spatialEncrypted;
-                const mult = activeWebAudio ? 1.0 : (window.__spatialGainVal ?? 1.0);
-                nativeSetVol.call(this, Math.max(0, Math.min(1, clamped * mult)));
-                if (this.__spatialElemGain && this.__spatialElemGain.gain) {
+                if (activeWebAudio && this.__spatialElemGain && this.__spatialElemGain.gain) {
+                  nativeSetVol.call(this, 1.0);
                   this.__spatialElemGain.gain.value = clamped;
+                } else {
+                  const mult = window.__spatialGainVal ?? 1.0;
+                  nativeSetVol.call(this, Math.max(0, Math.min(1, clamped * mult)));
                 }
               }
             });
@@ -369,7 +461,7 @@ public final class SpatialBrowserKeyBridge {
           const canWebAudioHook = (el) => {
             if (isDrmSite) return false;
             try {
-              if (el.mediaKeys || el.__spatialEncrypted) return false;
+              if (el.mediaKeys || el.__spatialEncrypted || el.srcObject) return false;
               const src = el.currentSrc || el.src || '';
               if (!src || src.startsWith('blob:') || src.startsWith('data:')) return true;
               if (el.crossOrigin) return true;
@@ -386,6 +478,7 @@ public final class SpatialBrowserKeyBridge {
 
           const hookMediaElement = (el) => {
             if (!el || !(el instanceof HTMLMediaElement)) return;
+            el.__spatialSeen = true;
             mediaSet.add(el);
             if (!el.__spatialEncryptedHooked) {
               el.__spatialEncryptedHooked = true;
@@ -401,11 +494,12 @@ public final class SpatialBrowserKeyBridge {
               };
               el.addEventListener('play', onPlay);
               el.addEventListener('playing', onPlay);
+              el.addEventListener('volumechange', onPlay);
             }
             if (typeof el.__spatialSiteVol !== 'number' && nativeGetVol) {
               el.__spatialSiteVol = nativeGetVol.call(el);
             }
-            if (!el.__spatialPannerTried && !el.paused && canWebAudioHook(el) && ensureSharedGraph()) {
+            if (!el.__spatialPannerTried && !el.paused && !el.muted && canWebAudioHook(el) && ensureSharedGraph()) {
               el.__spatialPannerTried = true;
               try {
                 if (sharedCtx.state === 'suspended') {
@@ -451,7 +545,7 @@ public final class SpatialBrowserKeyBridge {
             const origConnect = AudioNode.prototype.connect;
             AudioNode.prototype.connect = function(dest, ...rest) {
               try {
-                if (dest && this.context && !this.context.__spatialInternal && dest === this.context.destination) {
+                if (dest && this.context && !this.context.__spatialInternal && !(window.OfflineAudioContext && this.context instanceof window.OfflineAudioContext) && dest === this.context.destination) {
                   let ctrl = this.context.__spatialCtrl;
                   if (!ctrl && this.context.createStereoPanner && this.context.createGain) {
                     const panner = this.context.createStereoPanner();
@@ -493,8 +587,41 @@ public final class SpatialBrowserKeyBridge {
           };
           scanDomMedia();
           try {
-            const observer = new MutationObserver(() => scanDomMedia());
+            let scanPending = false;
+            const observer = new MutationObserver(() => {
+              if (scanPending) return;
+              scanPending = true;
+              setTimeout(() => {
+                scanPending = false;
+                scanDomMedia();
+              }, 150);
+            });
             observer.observe(document.documentElement || document.body, { childList: true, subtree: true });
+          } catch (e) {}
+
+          try {
+            window.addEventListener('message', (ev) => {
+              try {
+                const d = ev.data;
+                if (!d) return;
+                if (d.__spatialAudioRequest && ev.source && ev.source !== window) {
+                  ev.source.postMessage({
+                    __spatialAudioRelay: [
+                      window.__spatialGainVal ?? 1.0,
+                      window.__spatialPanVal ?? 0.0,
+                      window.__spatialCutoffVal ?? 20000.0
+                    ]
+                  }, '*');
+                  return;
+                }
+                if (Array.isArray(d.__spatialAudioRelay) && window.parent !== window) {
+                  if (window.__spatialSetAudio) window.__spatialSetAudio(d.__spatialAudioRelay[0], d.__spatialAudioRelay[1], d.__spatialAudioRelay[2]);
+                }
+              } catch (e) {}
+            });
+            if (window.parent !== window) {
+              window.parent.postMessage({ __spatialAudioRequest: true }, '*');
+            }
           } catch (e) {}
 
           window.__spatialSetAudio = (gain, pan, cutoff) => {
@@ -505,8 +632,29 @@ public final class SpatialBrowserKeyBridge {
             window.__spatialPanVal = p;
             window.__spatialCutoffVal = c;
 
+            // Relay to child iframes via postMessage (safe, no native frame enumeration from Java)
+            try {
+              const fr = window.frames;
+              for (let i = 0; i < fr.length; i++) {
+                try { fr[i].postMessage({ __spatialAudioRelay: [g, p, c] }, '*'); } catch (e) {}
+              }
+            } catch (e) {}
+
+            try {
+              const domMedia = document.querySelectorAll('video, audio');
+              for (let i = 0; i < domMedia.length; i++) {
+                if (!domMedia[i].__spatialSeen) {
+                  hookMediaElement(domMedia[i]);
+                }
+              }
+            } catch (e) {}
+
             mediaSet.forEach(el => {
-              if (el && nativeSetVol) {
+              if (!el || !el.isConnected) {
+                mediaSet.delete(el);
+                return;
+              }
+              if (nativeSetVol) {
                 const siteVol = typeof el.__spatialSiteVol === 'number' ? el.__spatialSiteVol : 1.0;
                 const activeWebAudio = el.__spatialPannerConnected && sharedCtx && sharedCtx.state === 'running' && !el.mediaKeys && !el.__spatialEncrypted;
                 const mult = activeWebAudio ? 1.0 : g;
@@ -585,8 +733,6 @@ public final class SpatialBrowserKeyBridge {
     private SpatialBrowserKeyBridge() {}
 
     public static void handleKeyPress(MCEFBrowser browser, KeyEvent event) {
-        browser.setFocus(true);
-
         int key = event.key();
         int mods = event.modifiers();
         boolean ctrl = (mods & InputConstants.MOD_CONTROL) != 0;
@@ -704,44 +850,31 @@ public final class SpatialBrowserKeyBridge {
         return STREAMING_COMPAT_JS;
     }
 
-    private static File locateWidevineCdmDll() {
-        List<File> roots = new ArrayList<>();
-        roots.add(new File("config/mcef-modern/cache/WidevineCdm"));
-        String userHome = System.getProperty("user.home", "");
-        if (!userHome.isBlank()) {
-            roots.add(new File(userHome, "AppData/Roaming/PrismLauncher/instances/Test Raw/minecraft/config/mcef-modern/cache/WidevineCdm"));
-            roots.add(new File(userHome, "AppData/Roaming/PrismLauncher/instances/Test Raw2/minecraft/config/mcef-modern/cache/WidevineCdm"));
-            roots.add(new File(userHome, "AppData/Roaming/PrismLauncher/instances/26.3 -D/minecraft/config/mcef-modern/cache/WidevineCdm"));
-            roots.add(new File(userHome, ".minecraft/config/mcef-modern/cache/WidevineCdm"));
-        }
-        for (File root : roots) {
-            if (root.isDirectory()) {
-                File[] verDirs = root.listFiles(File::isDirectory);
-                if (verDirs != null) {
-                    for (File vd : verDirs) {
-                        File dll = new File(vd, "_platform_specific/win_x64/widevinecdm.dll");
-                        if (dll.isFile()) return dll;
-                    }
-                }
-            }
-        }
-        return null;
-    }
+    private static final String[] CEF_ARGS = {
+        "--autoplay-policy=no-user-gesture-required",
+        "--disable-features=EncryptedMediaHdcpPolicyCheck,PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies,MediaFoundationD3D11VideoCapture,MediaFoundationVideoEncodeAccelerator,AllowWgcScreenCapturer,AllowWgcWindowCapturer,ZeroCopyTabCapture,WebGPU,WebGPUService,SkiaGraphite,Vulkan,SpareRendererForSitePerProcess",
+        "--enable-features=PlatformHEVCDecoderSupport,AudioServiceOutOfProcess",
+        "--disable-webgpu",
+        "--disable-webrtc-hw-encoding",
+        "--disable-webrtc-hw-decoding",
+        "--disable-accelerated-video-encode",
+        "--disable-gpu-memory-buffer-video-frames",
+        "--user-agent=" + CHROME_USER_AGENT,
+        "--disable-blink-features=AutomationControlled",
+        "--allow-running-insecure-content",
+        "--use-fake-ui-for-media-stream"
+    };
 
-    private static String getWidevineVersion(File dllFile) {
-        if (dllFile == null) return "4.10.3112.0";
-        try {
-            File verFolder = dllFile.getParentFile().getParentFile();
-            File manifest = new File(verFolder, "manifest.json");
-            if (manifest.isFile()) {
-                String content = Files.readString(manifest.toPath());
-                Matcher m = Pattern.compile("\"version\"\\s*:\\s*\"([^\"]+)\"").matcher(content);
-                if (m.find()) {
-                    return m.group(1);
-                }
+    private static void applyCefSwitches(Object cmdLine) {
+        if (cmdLine == null) return;
+        for (String arg : CEF_ARGS) {
+            int eq = arg.indexOf('=');
+            if (eq > 2) {
+                appendSwitchWithValue(cmdLine, arg.substring(2, eq), arg.substring(eq + 1));
+            } else {
+                appendSwitch(cmdLine, arg.substring(2));
             }
-        } catch (Throwable ignored) {}
-        return "4.10.3112.0";
+        }
     }
 
     public static synchronized void configureCefBeforeInit() {
@@ -763,31 +896,7 @@ public final class SpatialBrowserKeyBridge {
                     }
                     if ("onBeforeCommandLineProcessing".equals(name) && args != null && args.length >= 2) {
                         patchCefAppSettingsAndArgs(cl, cefAppClass);
-                        String processType = args[0] instanceof String s ? s : "";
-                        Object cmdLine = args[1];
-                        if (cmdLine != null) {
-                            File cacheProfileDir = new File("config/mcef-modern/cache/profile");
-                            cacheProfileDir.mkdirs();
-                            appendSwitchWithValue(cmdLine, "user-data-dir", cacheProfileDir.getAbsolutePath());
-                            appendSwitchWithValue(cmdLine, "disk-cache-dir", cacheProfileDir.getAbsolutePath());
-                            appendSwitchWithValue(cmdLine, "autoplay-policy", "no-user-gesture-required");
-                            appendSwitchWithValue(cmdLine, "disable-features", "EncryptedMediaHdcpPolicyCheck,PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies,MediaFoundationD3D11VideoCapture");
-                            appendSwitchWithValue(cmdLine, "enable-features", "PlatformHEVCDecoderSupport,AudioServiceOutOfProcess,WidevineCdm");
-                            appendSwitch(cmdLine, "enable-widevine-cdm");
-                            appendSwitchWithValue(cmdLine, "user-agent", CHROME_USER_AGENT);
-                            appendSwitchWithValue(cmdLine, "disable-blink-features", "AutomationControlled");
-                            appendSwitch(cmdLine, "allow-running-insecure-content");
-
-                            File widevineDll = locateWidevineCdmDll();
-                            if (widevineDll != null) {
-                                String wvVer = getWidevineVersion(widevineDll);
-                                appendSwitchWithValue(cmdLine, "widevine-cdm-path", widevineDll.getAbsolutePath());
-                                appendSwitchWithValue(cmdLine, "widevine-cdm-version", wvVer);
-                                if (processType.isEmpty()) {
-                                    System.out.println("[SpatialWeb] Registered Widevine CDM: " + widevineDll.getAbsolutePath() + " (v" + wvVer + ")");
-                                }
-                            }
-                        }
+                        applyCefSwitches(args[1]);
                         return null;
                     }
                     if ("onScheduleMessagePumpWork".equals(name) && args != null && args.length >= 1) {
@@ -812,7 +921,7 @@ public final class SpatialBrowserKeyBridge {
             Method addAppHandler = cefAppClass.getMethod("addAppHandler", appHandlerInterface);
             addAppHandler.setAccessible(true);
             addAppHandler.invoke(null, appHandlerProxy);
-            System.out.println("[SpatialWeb] Configured CEF Widevine DRM & Chrome User-Agent handler");
+            System.out.println("[SpatialWeb] Configured CEF playback & Chrome User-Agent handler");
         } catch (Throwable error) {
             error.printStackTrace();
         }
@@ -820,71 +929,35 @@ public final class SpatialBrowserKeyBridge {
 
     private static void patchCefAppSettingsAndArgs(ClassLoader cl, Class<?> cefAppClass) {
         try {
-            // 1. Patch CefAppBuilder.DEFAULT_CEF_SETTINGS and strip --disable-web-security from DEFAULT_JCEF_ARGS
-            try {
-                Class<?> builderClass = Class.forName("me.friwi.jcefmaven.CefAppBuilder", false, cl);
-                Field defSettingsField = builderClass.getField("DEFAULT_CEF_SETTINGS");
-                Object defSettings = defSettingsField.get(null);
-                if (defSettings != null) {
-                    Class<?> sc = defSettings.getClass();
-                    File profileDir = new File("config/mcef-modern/cache/profile");
-                    profileDir.mkdirs();
-                    File rootDir = new File("config/mcef-modern/cache");
-                    rootDir.mkdirs();
-                    setFieldIfPresent(sc, defSettings, "cache_path", profileDir.getAbsolutePath());
-                    setFieldIfPresent(sc, defSettings, "root_cache_path", rootDir.getAbsolutePath());
-                    setFieldIfPresent(sc, defSettings, "persist_session_cookies", Boolean.TRUE);
-                    setFieldIfPresent(sc, defSettings, "user_agent", CHROME_USER_AGENT);
-                    setFieldIfPresent(sc, defSettings, "user_agent_product", "");
-                }
-                Field defArgsField = builderClass.getField("DEFAULT_JCEF_ARGS");
-                Object defArgs = defArgsField.get(null);
-                if (defArgs instanceof List<?> list) {
-                    list.removeIf(arg -> arg != null && arg.toString().contains("disable-web-security"));
-                }
-            } catch (Throwable ignored) {}
-
             Field selfField = cefAppClass.getDeclaredField("self");
             selfField.setAccessible(true);
             Object cefAppInstance = selfField.get(null);
             if (cefAppInstance == null) return;
 
-            // Replace CefAppHandlerAdapter.args_ so --disable-web-security is stripped and Widevine CDM is configured
             Class<?> adapterClass = Class.forName("org.cef.handler.CefAppHandlerAdapter", false, cl);
             Field argsField = adapterClass.getDeclaredField("args_");
             argsField.setAccessible(true);
-            List<String> argList = new ArrayList<>(List.of(
-                "--autoplay-policy=no-user-gesture-required",
-                "--enable-widevine-cdm",
-                "--disable-features=EncryptedMediaHdcpPolicyCheck,PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies,MediaFoundationD3D11VideoCapture",
-                "--enable-features=PlatformHEVCDecoderSupport,AudioServiceOutOfProcess,WidevineCdm",
-                "--user-agent=" + CHROME_USER_AGENT,
-                "--disable-blink-features=AutomationControlled",
-                "--allow-running-insecure-content"
-            ));
-            File widevineDll = locateWidevineCdmDll();
-            if (widevineDll != null) {
-                String wvVer = getWidevineVersion(widevineDll);
-                argList.add("--widevine-cdm-path=" + widevineDll.getAbsolutePath());
-                argList.add("--widevine-cdm-version=" + wvVer);
-            }
-            argsField.set(cefAppInstance, argList.toArray(new String[0]));
+            argsField.set(cefAppInstance, CEF_ARGS.clone());
 
-            // Patch CefSettings on CefApp so user_agent_product ("MCEF-Modern/0") is replaced with empty string and cache_path is set
+            // Patch CefSettings on CefApp so user_agent_product ("MCEF-Modern/0") is replaced with empty string
             Field settingsField = cefAppClass.getDeclaredField("settings_");
             settingsField.setAccessible(true);
             Object settings = settingsField.get(cefAppInstance);
             if (settings != null) {
                 Class<?> settingsClass = settings.getClass();
-                File profileDir = new File("config/mcef-modern/cache/profile");
-                profileDir.mkdirs();
-                File rootDir = new File("config/mcef-modern/cache");
-                rootDir.mkdirs();
-                setFieldIfPresent(settingsClass, settings, "cache_path", profileDir.getAbsolutePath());
-                setFieldIfPresent(settingsClass, settings, "root_cache_path", rootDir.getAbsolutePath());
                 setFieldIfPresent(settingsClass, settings, "user_agent", CHROME_USER_AGENT);
                 setFieldIfPresent(settingsClass, settings, "user_agent_product", "");
                 setFieldIfPresent(settingsClass, settings, "persist_session_cookies", Boolean.TRUE);
+
+                Field rootCacheField = settingsClass.getField("root_cache_path");
+                Object rootCache = rootCacheField.get(settings);
+                if (rootCache instanceof String rc && !rc.isBlank()) {
+                    Field cacheField = settingsClass.getField("cache_path");
+                    Object curCache = cacheField.get(settings);
+                    if (curCache == null || (curCache instanceof String s && s.isBlank())) {
+                        cacheField.set(settings, rc);
+                    }
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -953,8 +1026,6 @@ public final class SpatialBrowserKeyBridge {
                                 mc.execute(() -> SpatialManager.onBrowserMediaState(cefBrowser, data));
                             }
                             return Boolean.TRUE;
-                        } else if (msg != null && (msg.contains("instagram") || msg.contains("Instagram") || msg.contains("error") || msg.contains("Error") || msg.contains("SecurityError") || msg.contains("Failed"))) {
-                            System.out.println("[SpatialWeb Browser Console] " + msg);
                         }
                         return Boolean.FALSE;
                     } else if ("onAddressChange".equals(name) && args != null && args.length >= 3) {
@@ -1041,16 +1112,48 @@ public final class SpatialBrowserKeyBridge {
                                     exec.setAccessible(true);
                                     executeJsMethod = exec;
                                 }
+                                String frameUrl = String.valueOf(invokeNoArg(frame, "getURL")).toLowerCase(java.util.Locale.ROOT);
+                                boolean isYouTube = frameUrl.contains("youtube.com") || frameUrl.contains("youtu.be");
                                 exec.invoke(frame, getStreamingCompatJs(), "spatialweb://streaming-compat", 0);
-                                exec.invoke(frame, WALLPAPER_MODE_JS, "spatialweb://wallpaper-mode", 0);
+                                exec.invoke(frame, SPATIAL_AUDIO_INIT_JS, "spatialweb://spatial-audio-init", 0);
+                                if (!isYouTube) {
+                                    exec.invoke(frame, WALLPAPER_MODE_JS, "spatialweb://wallpaper-mode", 0);
+                                }
+                                if (!isYouTube) {
+                                    String earlyMicState = SpatialVoiceMicBridge.getEarlyStateJs(args[0]);
+                                    if (!earlyMicState.isEmpty()) {
+                                        exec.invoke(frame, earlyMicState, "spatialweb://virtual-mic-early", 0);
+                                    }
+                                    String earlyCamState = SpatialVoiceCamBridge.getEarlyStateJs(args[0]);
+                                    if (!earlyCamState.isEmpty()) {
+                                        exec.invoke(frame, earlyCamState, "spatialweb://virtual-cam-early", 0);
+                                    }
+                                    exec.invoke(frame, VIRTUAL_MIC_JS, "spatialweb://virtual-mic", 0);
+                                }
                                 if ("onLoadEnd".equals(name)) {
-                                    exec.invoke(frame, SPATIAL_AUDIO_INIT_JS, "spatialweb://spatial-audio-init", 0);
+                                    Object cefBrowser = args[0];
+                                    Minecraft mc = Minecraft.getInstance();
+                                    if (mc != null && cefBrowser != null && !isYouTube) {
+                                        mc.execute(() -> {
+                                            SpatialVoiceMicBridge.syncForCefBrowser(cefBrowser);
+                                            SpatialVoiceCamBridge.syncForCefBrowser(cefBrowser);
+                                        });
+                                    }
                                 }
                             } catch (Throwable ignored) {
                             }
                         }
                     } else if ("onLoadError".equals(name) && args != null && args.length >= 5) {
-                        System.err.println("[SpatialWeb Browser LoadError] url=" + args[4] + " code=" + args[2] + " text=" + args[3]);
+                        String failedUrl = String.valueOf(args[4]);
+                        String errText = String.valueOf(args[3]);
+                        boolean isMain = true;
+                        if (args[1] != null) {
+                            Object mainRes = invokeNoArg(args[1], "isMain");
+                            if (mainRes instanceof Boolean b) isMain = b;
+                        }
+                        if (isMain || !"ERR_ABORTED".equals(errText)) {
+                            System.err.println("[SpatialWeb Browser LoadError] url=" + failedUrl + " code=" + args[2] + " text=" + errText);
+                        }
                     }
                     return null;
                 }
@@ -1058,6 +1161,103 @@ public final class SpatialBrowserKeyBridge {
             Method addLoadHandler = client.getClass().getMethod("addLoadHandler", loadHandlerInterface);
             addLoadHandler.setAccessible(true);
             addLoadHandler.invoke(client, loadProxy);
+
+            // 4. RequestHandler: normalize Sec-CH-UA / User-Agent headers for Instagram & Google Drive,
+            // and auto-recover if a renderer process crashes or freezes.
+            try {
+                Class<?> requestHandlerInterface = Class.forName("org.cef.handler.CefRequestHandler", false, cl);
+                Class<?> resourceHandlerInterface = Class.forName("org.cef.handler.CefResourceRequestHandler", false, cl);
+                Object resourceProxy = Proxy.newProxyInstance(
+                    cl,
+                    new Class<?>[]{resourceHandlerInterface},
+                    (proxyObj, method, args) -> {
+                        String name = method.getName();
+                        if ("hashCode".equals(name) && (args == null || args.length == 0)) return System.identityHashCode(proxyObj);
+                        if ("equals".equals(name) && args != null && args.length == 1) return proxyObj == args[0];
+                        if ("toString".equals(name) && (args == null || args.length == 0)) return "SpatialWebResourceRequestHandler";
+                        if ("onBeforeResourceLoad".equals(name) && args != null && args.length >= 3) {
+                            Object request = args[2];
+                            if (request != null) {
+                                try {
+                                    String reqUrl = String.valueOf(invokeNoArg(request, "getURL")).toLowerCase(java.util.Locale.ROOT);
+                                    // Only normalize headers where it is needed (Instagram / Google Drive).
+                                    // Never touch YouTube / googlevideo traffic.
+                                    boolean needsHeaders = reqUrl.contains("instagram.com") || reqUrl.contains("cdninstagram.com")
+                                        || reqUrl.contains("drive.google.com") || reqUrl.contains("docs.google.com");
+                                    if (needsHeaders) {
+                                        Method setHdr = request.getClass().getMethod("setHeaderByName", String.class, String.class, boolean.class);
+                                        setHdr.setAccessible(true);
+                                        setHdr.invoke(request, "Sec-CH-UA", "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"146\", \"Google Chrome\";v=\"146\"", true);
+                                        setHdr.invoke(request, "Sec-CH-UA-Mobile", "?0", true);
+                                        setHdr.invoke(request, "Sec-CH-UA-Platform", "\"Windows\"", true);
+                                        setHdr.invoke(request, "User-Agent", CHROME_USER_AGENT, true);
+                                    }
+                                } catch (Throwable ignored) {}
+                            }
+                            return Boolean.FALSE;
+                        }
+                        if (method.getReturnType() == boolean.class) {
+                            return Boolean.FALSE;
+                        }
+                        return null;
+                    }
+                );
+
+                Object requestProxy = Proxy.newProxyInstance(
+                    cl,
+                    new Class<?>[]{requestHandlerInterface},
+                    (proxyObj, method, args) -> {
+                        String name = method.getName();
+                        if ("hashCode".equals(name) && (args == null || args.length == 0)) return System.identityHashCode(proxyObj);
+                        if ("equals".equals(name) && args != null && args.length == 1) return proxyObj == args[0];
+                        if ("toString".equals(name) && (args == null || args.length == 0)) return "SpatialWebRequestHandler";
+                        if ("getResourceRequestHandler".equals(name)) {
+                            try {
+                                if (args != null && args.length >= 3 && args[2] != null) {
+                                    String u = String.valueOf(invokeNoArg(args[2], "getURL")).toLowerCase(java.util.Locale.ROOT);
+                                    if (!(u.contains("instagram.com") || u.contains("cdninstagram.com")
+                                        || u.contains("drive.google.com") || u.contains("docs.google.com"))) {
+                                        return null; // default handling for everything else (YouTube etc.)
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                            return resourceProxy;
+                        }
+                        if ("onRenderProcessTerminated".equals(name) && args != null && args.length >= 2) {
+                            Object cefBrowser = args[0];
+                            Object status = args[1];
+                            long now = System.currentTimeMillis();
+                            long lastCrash = LAST_RENDER_CRASH_MS.getAndSet(now);
+                            int burst = (now - lastCrash < 30_000L) ? RENDER_CRASH_BURST.incrementAndGet() : 1;
+                            if (now - lastCrash >= 30_000L) {
+                                RENDER_CRASH_BURST.set(1);
+                            }
+                            if (burst <= 3) {
+                                System.err.println("[SpatialWeb] Renderer process terminated (status=" + status + ", burst=" + burst + "), reloading page...");
+                                if (cefBrowser != null) {
+                                    try {
+                                        Method reloadM = cefBrowser.getClass().getMethod("reload");
+                                        reloadM.setAccessible(true);
+                                        reloadM.invoke(cefBrowser);
+                                    } catch (Throwable ignored) {}
+                                }
+                            } else {
+                                System.err.println("[SpatialWeb] Renderer process terminated repeatedly (status=" + status + "), pausing auto-reload to avoid loop.");
+                            }
+                            return null;
+                        }
+                        if (method.getReturnType() == boolean.class) {
+                            return Boolean.FALSE;
+                        }
+                        return null;
+                    }
+                );
+                Method addRequestHandler = client.getClass().getMethod("addRequestHandler", requestHandlerInterface);
+                addRequestHandler.setAccessible(true);
+                addRequestHandler.invoke(client, requestProxy);
+            } catch (Throwable reqErr) {
+                System.err.println("[SpatialWeb] Could not register CefRequestHandler: " + reqErr.getMessage());
+            }
 
             displayHandlerRegistered = true;
         } catch (Throwable error) {
@@ -1089,6 +1289,8 @@ public final class SpatialBrowserKeyBridge {
             }
             // Allow known OAuth / login / mainstream media domains
             return targetHost.equals("google.com")
+                || targetHost.equals("googleusercontent.com")
+                || targetHost.equals("gstatic.com")
                 || targetHost.equals("spotify.com")
                 || targetHost.equals("scdn.co")
                 || targetHost.equals("spotifycdn.com")
@@ -1107,7 +1309,9 @@ public final class SpatialBrowserKeyBridge {
                 || targetHost.equals("reddit.com")
                 || targetHost.equals("twitter.com")
                 || targetHost.equals("x.com")
-                || targetHost.equals("instagram.com");
+                || targetHost.equals("instagram.com")
+                || targetHost.equals("cdninstagram.com")
+                || targetHost.equals("threads.net");
         } catch (Throwable ignored) {
             return false;
         }
@@ -1122,6 +1326,378 @@ public final class SpatialBrowserKeyBridge {
             return parts[parts.length - 2] + "." + parts[parts.length - 1];
         }
         return clean;
+    }
+
+    private static final String VIRTUAL_MIC_JS = """
+        (() => {
+          if (window.location && window.location.protocol === 'about:') return;
+          if (window.__spatialVirtualMicInstalled) return;
+          window.__spatialVirtualMicInstalled = true;
+          window.__spatialVoiceMicEnabled = window.__spatialVoiceMicEnabled || false;
+          window.__spatialVoiceMicPort = window.__spatialVoiceMicPort || 0;
+          window.__spatialVoiceCamEnabled = window.__spatialVoiceCamEnabled || false;
+
+          if (!navigator.mediaDevices) return;
+          const origEnum = navigator.mediaDevices.enumerateDevices
+            ? navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices)
+            : null;
+          const origGum = navigator.mediaDevices.getUserMedia
+            ? navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices)
+            : null;
+
+          const RING_SIZE = 32768;
+          const PREBUFFER_SAMPLES = 3840; // 80ms jitter buffer at 48kHz
+          const MAX_LATENCY_SAMPLES = 12000; // 250ms cap
+          const ring = new Float32Array(RING_SIZE);
+          let writeIdx = 0;
+          let readIdx = 0;
+          let buffered = 0;
+          let playing = false;
+          let lastSample = 0;
+          let micCtx = null;
+          let workletPort = null;
+
+          function pushSamples(int16Arr) {
+            if (workletPort) {
+              const floats = new Float32Array(int16Arr.length);
+              for (let i = 0; i < int16Arr.length; i++) {
+                floats[i] = int16Arr[i] / 32768.0;
+              }
+              workletPort.postMessage(floats, [floats.buffer]);
+              return;
+            }
+            for (let i = 0; i < int16Arr.length; i++) {
+              if (buffered >= RING_SIZE) {
+                readIdx = (readIdx + 1) % RING_SIZE;
+                buffered--;
+              }
+              ring[writeIdx] = int16Arr[i] / 32768.0;
+              writeIdx = (writeIdx + 1) % RING_SIZE;
+              buffered++;
+            }
+            if (buffered > MAX_LATENCY_SAMPLES) {
+              const drop = buffered - (PREBUFFER_SAMPLES + 960);
+              readIdx = (readIdx + drop) % RING_SIZE;
+              buffered -= drop;
+            }
+            if (!playing && buffered >= PREBUFFER_SAMPLES) {
+              playing = true;
+            }
+          }
+
+          window.__spatialPushMicPcm = (b64) => {
+            if (!window.__spatialVoiceMicEnabled || !b64) return;
+            if (micCtx && micCtx.state === 'suspended') {
+              micCtx.resume().catch(() => {});
+            }
+            try {
+              const bin = atob(b64);
+              const bytes = new Uint8Array(bin.length);
+              for (let i = 0; i < bin.length; i++) {
+                bytes[i] = bin.charCodeAt(i);
+              }
+              const evenLen = bytes.length & ~1;
+              if (evenLen > 0) {
+                pushSamples(new Int16Array(bytes.buffer, 0, evenLen / 2));
+              }
+            } catch (e) {}
+          };
+
+          function configureVirtualAudioTrack(track) {
+            if (!track) return;
+            const origGetSettings = track.getSettings ? track.getSettings.bind(track) : () => ({});
+            track.getSettings = () => ({
+              ...origGetSettings(),
+              autoGainControl: false,
+              noiseSuppression: false,
+              echoCancellation: false,
+              channelCount: 1,
+              sampleRate: 48000,
+              deviceId: 'spatialweb-voicechat-mic'
+            });
+            track.applyConstraints = async () => {};
+          }
+
+          function createVirtualMicStream() {
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            const ctx = new AudioCtx({ sampleRate: 48000 });
+            micCtx = ctx;
+            if (ctx.state === 'suspended') {
+              ctx.resume().catch(() => {});
+            }
+            const dest = ctx.createMediaStreamDestination();
+            dest.stream.getAudioTracks().forEach(configureVirtualAudioTrack);
+
+            // Try AudioWorklet on real-time audio thread first; fallback to ScriptProcessor(2048) if CSP blocks blob:
+            let usedWorklet = false;
+            if (ctx.audioWorklet) {
+              try {
+                const workletSrc = `
+                  class SpatialMicProc extends AudioWorkletProcessor {
+                    constructor() {
+                      super();
+                      this.RING = 32768;
+                      this.PREBUF = 3840;
+                      this.MAXLAT = 12000;
+                      this.ring = new Float32Array(this.RING);
+                      this.w = 0; this.r = 0; this.buf = 0;
+                      this.playing = false; this.last = 0;
+                      this.port.onmessage = (e) => {
+                        const arr = e.data;
+                        for (let i = 0; i < arr.length; i++) {
+                          if (this.buf >= this.RING) { this.r = (this.r + 1) % this.RING; this.buf--; }
+                          this.ring[this.w] = arr[i];
+                          this.w = (this.w + 1) % this.RING;
+                          this.buf++;
+                        }
+                        if (this.buf > this.MAXLAT) {
+                          const d = this.buf - (this.PREBUF + 960);
+                          this.r = (this.r + d) % this.RING;
+                          this.buf -= d;
+                        }
+                        if (!this.playing && this.buf >= this.PREBUF) this.playing = true;
+                      };
+                    }
+                    process(inputs, outputs) {
+                      const out = outputs[0][0];
+                      if (!out) return true;
+                      for (let i = 0; i < out.length; i++) {
+                        if (this.playing && this.buf > 0) {
+                          const s = this.ring[this.r];
+                          this.r = (this.r + 1) % this.RING;
+                          this.buf--;
+                          this.last = s;
+                          out[i] = s;
+                        } else {
+                          this.playing = false;
+                          this.last *= 0.85;
+                          out[i] = Math.abs(this.last) < 0.0001 ? 0 : this.last;
+                        }
+                      }
+                      return true;
+                    }
+                  }
+                  registerProcessor('spatial-mic-proc', SpatialMicProc);
+                `;
+                const blobUrl = URL.createObjectURL(new Blob([workletSrc], { type: 'application/javascript' }));
+                usedWorklet = true;
+                ctx.audioWorklet.addModule(blobUrl).then(() => {
+                  const node = new AudioWorkletNode(ctx, 'spatial-mic-proc', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1] });
+                  workletPort = node.port;
+                  node.connect(dest);
+                  URL.revokeObjectURL(blobUrl);
+                }).catch(() => {
+                  workletPort = null;
+                  const proc = ctx.createScriptProcessor(2048, 1, 1);
+                  proc.onaudioprocess = (ev) => {
+                    const out = ev.outputBuffer.getChannelData(0);
+                    for (let i = 0; i < out.length; i++) {
+                      if (playing && buffered > 0) {
+                        const s = ring[readIdx];
+                        readIdx = (readIdx + 1) % RING_SIZE;
+                        buffered--;
+                        lastSample = s;
+                        out[i] = s;
+                      } else {
+                        playing = false;
+                        lastSample *= 0.85;
+                        out[i] = Math.abs(lastSample) < 0.0001 ? 0 : lastSample;
+                      }
+                    }
+                  };
+                  proc.connect(dest);
+                });
+              } catch (e) {
+                usedWorklet = false;
+              }
+            }
+            if (!usedWorklet) {
+              const proc = ctx.createScriptProcessor(2048, 1, 1);
+              proc.onaudioprocess = (ev) => {
+                const out = ev.outputBuffer.getChannelData(0);
+                for (let i = 0; i < out.length; i++) {
+                  if (playing && buffered > 0) {
+                    const s = ring[readIdx];
+                    readIdx = (readIdx + 1) % RING_SIZE;
+                    buffered--;
+                    lastSample = s;
+                    out[i] = s;
+                  } else {
+                    playing = false;
+                    lastSample *= 0.85;
+                    out[i] = Math.abs(lastSample) < 0.0001 ? 0 : lastSample;
+                  }
+                }
+              };
+              proc.connect(dest);
+            }
+            return dest.stream;
+          }
+
+          // Virtual Webcam (<canvas>.captureStream)
+          let camCanvas = null;
+          let camCtx = null;
+          let camImg = null;
+          let camLoading = false;
+
+          function ensureCamCanvas() {
+            if (!camCanvas) {
+              if (!document || !document.createElement) return null;
+              const c = document.createElement('canvas');
+              if (!c || typeof c.getContext !== 'function') return null;
+              camCanvas = c;
+              camCanvas.width = 640;
+              camCanvas.height = 360;
+              camCtx = camCanvas.getContext('2d', { willReadFrequently: true });
+              if (camCtx) {
+                camCtx.fillStyle = '#000000';
+                camCtx.fillRect(0, 0, camCanvas.width, camCanvas.height);
+              }
+            }
+            return camCanvas;
+          }
+
+          window.__spatialPushCamBlack = () => {
+            if (!camCtx || !camCanvas) return;
+            camCtx.fillStyle = '#000000';
+            camCtx.fillRect(0, 0, camCanvas.width, camCanvas.height);
+          };
+
+          window.__spatialPushCamFrame = (b64) => {
+            if (!window.__spatialVoiceCamEnabled || !b64 || camLoading) return;
+            ensureCamCanvas();
+            if (!camImg) {
+              camImg = new Image();
+              camImg.onload = () => {
+                camLoading = false;
+                if (camImg.naturalWidth > 0 && camImg.naturalHeight > 0 &&
+                    (camCanvas.width !== camImg.naturalWidth || camCanvas.height !== camImg.naturalHeight)) {
+                  camCanvas.width = camImg.naturalWidth;
+                  camCanvas.height = camImg.naturalHeight;
+                }
+                if (camCtx) camCtx.drawImage(camImg, 0, 0, camCanvas.width, camCanvas.height);
+              };
+              camImg.onerror = () => { camLoading = false; };
+            }
+            camLoading = true;
+            camImg.src = 'data:image/jpeg;base64,' + b64;
+          };
+
+          function createVirtualCamStream() {
+            const canvas = ensureCamCanvas();
+            const fps = window.__spatialVoiceCamFps || 15;
+            return canvas.captureStream(fps);
+          }
+
+          if (origEnum) {
+            navigator.mediaDevices.enumerateDevices = async () => {
+              let list = [];
+              try { list = await origEnum(); } catch (e) {}
+              let result = list;
+              if (window.__spatialVoiceMicEnabled) {
+                const nonAudioInputs = result.filter(d => d && d.kind !== 'audioinput');
+                result = [
+                  {
+                    deviceId: 'default',
+                    kind: 'audioinput',
+                    label: 'Simple Voice Chat (In-Game)',
+                    groupId: 'spatialweb',
+                    toJSON() { return this; }
+                  },
+                  {
+                    deviceId: 'spatialweb-voicechat-mic',
+                    kind: 'audioinput',
+                    label: 'Simple Voice Chat (In-Game)',
+                    groupId: 'spatialweb',
+                    toJSON() { return this; }
+                  },
+                  ...nonAudioInputs
+                ];
+              }
+              if (window.__spatialVoiceCamEnabled) {
+                const nonVideoInputs = result.filter(d => d && d.kind !== 'videoinput');
+                result = [
+                  ...nonVideoInputs,
+                  {
+                    deviceId: 'spatialweb-screen-cam',
+                    kind: 'videoinput',
+                    label: 'SpatialWeb Screen Cam (In-Game)',
+                    groupId: 'spatialweb-cam',
+                    toJSON() { return this; }
+                  }
+                ];
+              }
+              return result;
+            };
+          }
+
+          if (origGum) {
+            navigator.mediaDevices.getUserMedia = async (constraints) => {
+              const wantAudio = Boolean(constraints && constraints.audio);
+              const wantVideo = Boolean(constraints && constraints.video);
+              const reqVideoId = (constraints && constraints.video && typeof constraints.video === 'object') ? JSON.stringify(constraints.video.deviceId || '') : '';
+              const reqAudioId = (constraints && constraints.audio && typeof constraints.audio === 'object') ? JSON.stringify(constraints.audio.deviceId || '') : '';
+              const useVirtualAudio = wantAudio && (window.__spatialVoiceMicEnabled || reqAudioId.includes('spatialweb-voicechat-mic'));
+              const useVirtualVideo = wantVideo && (window.__spatialVoiceCamEnabled || reqVideoId.includes('spatialweb-screen-cam'));
+
+              if (useVirtualAudio || useVirtualVideo) {
+                const combined = new MediaStream();
+                if (useVirtualAudio) {
+                  createVirtualMicStream().getAudioTracks().forEach(t => combined.addTrack(t));
+                } else if (wantAudio) {
+                  try {
+                    const realAudio = await origGum({ audio: constraints.audio });
+                    realAudio.getAudioTracks().forEach(t => combined.addTrack(t));
+                  } catch (e) {}
+                }
+                if (useVirtualVideo) {
+                  createVirtualCamStream().getVideoTracks().forEach(t => combined.addTrack(t));
+                } else if (wantVideo) {
+                  try {
+                    const realVideo = await origGum({ video: constraints.video });
+                    realVideo.getVideoTracks().forEach(t => combined.addTrack(t));
+                  } catch (e) {}
+                }
+                return combined;
+              }
+              return origGum(constraints);
+            };
+          }
+        })();
+        """;
+
+    public static void setVirtualMicState(MCEFBrowser browser, boolean enabled, int port) {
+        if (browser == null) return;
+        String js = VIRTUAL_MIC_JS
+            + "\nwindow.__spatialVoiceMicEnabled = " + enabled + ";"
+            + "\nwindow.__spatialVoiceMicPort = " + port + ";"
+            + (enabled ? "\ntry { if (navigator.mediaDevices) navigator.mediaDevices.dispatchEvent(new Event('devicechange')); } catch (e) {}" : "");
+        executeMainFrameJavaScript(browser, js, "spatialweb://virtual-mic-state");
+    }
+
+    public static void pushMicPcmBase64(MCEFBrowser browser, String b64) {
+        if (browser == null || b64 == null) return;
+        executeJavaScript(browser, "if (window.__spatialPushMicPcm) window.__spatialPushMicPcm('" + b64 + "');", "spatialweb://virtual-mic-pcm");
+    }
+
+    public static void setVirtualCamState(MCEFBrowser browser, boolean enabled, int fps) {
+        if (browser == null) return;
+        String js = VIRTUAL_MIC_JS
+            + "\nwindow.__spatialVoiceCamEnabled = " + enabled + ";"
+            + "\nwindow.__spatialVoiceCamFps = " + fps + ";"
+            + "\nif (!" + enabled + " && window.__spatialPushCamBlack) window.__spatialPushCamBlack();"
+            + (enabled ? "\ntry { if (navigator.mediaDevices) navigator.mediaDevices.dispatchEvent(new Event('devicechange')); } catch (e) {}" : "");
+        executeMainFrameJavaScript(browser, js, "spatialweb://virtual-cam-state");
+    }
+
+    public static void pushCamFrameBase64(MCEFBrowser browser, String b64) {
+        if (browser == null || b64 == null) return;
+        executeJavaScript(browser, "if (window.__spatialPushCamFrame) window.__spatialPushCamFrame('" + b64 + "');", "spatialweb://virtual-cam-frame");
+    }
+
+    public static void pushCamBlack(MCEFBrowser browser) {
+        if (browser == null) return;
+        executeJavaScript(browser, "if (window.__spatialPushCamBlack) window.__spatialPushCamBlack();", "spatialweb://virtual-cam-black");
     }
 
     public static void pollTextInputFocus(MCEFBrowser browser) {
@@ -1152,6 +1728,9 @@ public final class SpatialBrowserKeyBridge {
             pan,
             cutoffFreq
         );
+        // Main frame only (as in v1.9.8-stable-2). Enumerating every frame via getFrameIdentifiers/
+        // getFrameByIdentifier from the render thread at audio-update rate hits speculative/detached
+        // frames during YouTube navigation and crashes the renderer. Iframes get the values via postMessage relay.
         executeMainFrameJavaScript(browser, call, "spatialweb://spatial-audio");
     }
 
@@ -1285,58 +1864,21 @@ public final class SpatialBrowserKeyBridge {
         return getMainFrame(browser);
     }
 
-    private static void executeJavaScriptOnAllFrames(MCEFBrowser browser, String script, String sourceUrl) {
-        if (browser == null) return;
-        try {
-            executeMainFrameJavaScript(browser, script, sourceUrl);
-
-            Method getFrameIds = getFrameIdsMethod;
-            if (getFrameIds == null) {
-                getFrameIds = browser.getClass().getMethod("getFrameIdentifiers");
-                getFrameIds.setAccessible(true);
-                getFrameIdsMethod = getFrameIds;
-            }
-            Object idsObj = getFrameIds.invoke(browser);
-            if (idsObj instanceof java.util.Collection<?> ids) {
-                Method getFrameById = getFrameByIdMethod;
-                if (getFrameById == null) {
-                    getFrameById = browser.getClass().getMethod("getFrameByIdentifier", String.class);
-                    getFrameById.setAccessible(true);
-                    getFrameByIdMethod = getFrameById;
-                }
-                Method exec = executeJsMethod;
-                for (Object id : ids) {
-                    if (id instanceof String frameId) {
-                        try {
-                            Object frame = getFrameById.invoke(browser, frameId);
-                            if (frame != null) {
-                                Object isValid = invokeNoArg(frame, "isValid");
-                                if (isValid == null || Boolean.TRUE.equals(isValid)) {
-                                    Object isMain = invokeNoArg(frame, "isMain");
-                                    if (Boolean.FALSE.equals(isMain)) {
-                                        if (exec == null) {
-                                            exec = frame.getClass().getMethod("executeJavaScript", String.class, String.class, int.class);
-                                            exec.setAccessible(true);
-                                            executeJsMethod = exec;
-                                        }
-                                        exec.invoke(frame, script, sourceUrl, 0);
-                                    }
-                                }
-                            }
-                        } catch (Throwable ignored) {}
-                    }
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-    }
-
     private static void executeMainFrameJavaScript(MCEFBrowser browser, String script, String sourceUrl) {
         executeJavaScript(browser, script, sourceUrl);
     }
 
     private static void executeJavaScript(MCEFBrowser browser, String script, String sourceUrl) {
         if (browser == null) return;
+        try {
+            Object checkFrame = getMainFrame(browser);
+            if (checkFrame != null) {
+                Object isValid = invokeNoArg(checkFrame, "isValid");
+                if (isValid != null && !Boolean.TRUE.equals(isValid)) {
+                    return;
+                }
+            }
+        } catch (Throwable ignored) {}
         try {
             Method m = browserExecuteJsMethod;
             if (m == null) {

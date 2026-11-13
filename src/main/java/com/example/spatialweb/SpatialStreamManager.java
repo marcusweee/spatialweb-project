@@ -83,12 +83,15 @@ public final class SpatialStreamManager {
             BROADCASTERS.put(screen.getId(), broadcaster);
             screen.isStreamBroadcasting = true;
             screen.isStreamViewer = false;
-            screen.originalWebUrl = screen.getCurrentUrl();
+            String cur = screen.getCurrentUrl();
+            if (cur != null && !cur.startsWith("spatialstream://")) {
+                screen.originalWebUrl = cur;
+            }
 
             String streamUrl = "spatialstream://" + broadcaster.getHostIp() + ":" + broadcaster.getPort() + "/stream";
             System.out.println("[SpatialStream] Started 30+ FPS stream broadcast at " + streamUrl);
 
-            // Force browser to repaint immediately so initial frame is available
+            // Seed initial frame via createScreenshot without forcing a heavy DOM resize
             if (screen.browser != null) {
                 try {
                     java.lang.reflect.Method getCefM = screen.browser.getClass().getMethod("getCefBrowser");
@@ -98,7 +101,7 @@ public final class SpatialStreamManager {
                         try {
                             java.lang.reflect.Method setFpsM = cef.getClass().getMethod("setWindowlessFrameRate", int.class);
                             setFpsM.setAccessible(true);
-                            setFpsM.invoke(cef, 60);
+                            setFpsM.invoke(cef, 30);
                         } catch (Throwable ignored) {}
 
                         java.lang.reflect.Method m = cef.getClass().getMethod("createScreenshot", boolean.class);
@@ -109,17 +112,6 @@ public final class SpatialStreamManager {
                             future.thenAccept(broadcaster::setInitialScreenshot);
                         }
                     }
-                } catch (Throwable ignored) {}
-
-                int w = screen.lastBrowserWidth > 0 ? screen.lastBrowserWidth : Math.max(100, (int) (screen.width * SpatialScreen.PIXELS_PER_UNIT));
-                int h = screen.lastBrowserHeight > 0 ? screen.lastBrowserHeight : Math.max(100, (int) (screen.height * SpatialScreen.PIXELS_PER_UNIT));
-                try {
-                    screen.browser.resize(w + 1, h);
-                    Minecraft.getInstance().execute(() -> {
-                        if (screen.browser != null) {
-                            screen.browser.resize(w, h);
-                        }
-                    });
                 } catch (Throwable ignored) {}
             }
 
@@ -240,6 +232,8 @@ public final class SpatialStreamManager {
         private final AtomicLong seqCounter = new AtomicLong(0);
         private volatile long latestDeliveredSeq = 0L;
         private final Object seqLock = new Object();
+        private final java.util.concurrent.atomic.AtomicBoolean encodingInFlight = new java.util.concurrent.atomic.AtomicBoolean(false);
+        private byte[] reusableCaptureBuf;
 
         private static class StreamClient {
             final OutputStream os;
@@ -382,8 +376,12 @@ public final class SpatialStreamManager {
         }
 
         public void onFrame(ByteBuffer buffer, int width, int height) {
+            if (!running) return;
             long now = System.currentTimeMillis();
             if (now - lastCaptureMs < 28) { // Target ~35 FPS smooth streaming
+                return;
+            }
+            if (!encodingInFlight.compareAndSet(false, true)) {
                 return;
             }
             lastCaptureMs = now;
@@ -392,9 +390,15 @@ public final class SpatialStreamManager {
             int capacity = width * height * 4;
             ByteBuffer slice = buffer.duplicate();
             slice.clear();
-            if (slice.remaining() < capacity) return;
+            if (slice.remaining() < capacity) {
+                encodingInFlight.set(false);
+                return;
+            }
 
-            byte[] rawBytes = new byte[capacity];
+            if (reusableCaptureBuf == null || reusableCaptureBuf.length < capacity) {
+                reusableCaptureBuf = new byte[capacity];
+            }
+            byte[] rawBytes = reusableCaptureBuf;
             slice.get(rawBytes, 0, capacity);
 
             ENCODE_POOL.submit(() -> {
@@ -411,6 +415,8 @@ public final class SpatialStreamManager {
                     }
                 } catch (Throwable t) {
                     // ignore encode glitches
+                } finally {
+                    encodingInFlight.set(false);
                 }
             });
         }
@@ -590,6 +596,7 @@ public final class SpatialStreamManager {
             System.out.println("[SpatialStream-Receiver] Starting 30+ FPS receiver for " + activeUrl + " (isLocal=" + isLocal + ")");
 
             int consecutiveErrors = 0;
+            int totalFailures = 0;
             while (running && !screen.isClosing && !screen.isFullyClosed()) {
                 HttpURLConnection conn = null;
                 try {
@@ -603,10 +610,14 @@ public final class SpatialStreamManager {
                     int code = conn.getResponseCode();
                     if (code == 200) {
                         consecutiveErrors = 0;
+                        totalFailures = 0;
                         try (InputStream in = new BufferedInputStream(conn.getInputStream(), 65536)) {
                             while (running && !screen.isClosing && !screen.isFullyClosed()) {
                                 byte[] frameBytes = readMultipartFrame(in);
-                                if (frameBytes == null) break; // stream ended or disconnected
+                                if (frameBytes == null) {
+                                    totalFailures++;
+                                    break; // stream ended or disconnected
+                                }
                                 if (frameBytes.length > 80) { // ignore placeholder
                                     NativeImage img = NativeImage.read(frameBytes);
                                     if (img != null) {
@@ -621,9 +632,12 @@ public final class SpatialStreamManager {
                         }
                     } else if (localhostStreamUrl != null && !activeUrl.equals(localhostStreamUrl)) {
                         activeUrl = localhostStreamUrl;
+                    } else {
+                        totalFailures++;
                     }
                 } catch (Throwable t) {
                     consecutiveErrors++;
+                    totalFailures++;
                     if (consecutiveErrors >= 2) {
                         if (localhostStreamUrl != null && !activeUrl.equals(localhostStreamUrl)) {
                             System.out.println("[SpatialStream-Receiver] Primary stream reconnecting via localhost: " + localhostStreamUrl);
@@ -640,6 +654,22 @@ public final class SpatialStreamManager {
                     if (conn != null) {
                         try { conn.disconnect(); } catch (Throwable ignored) {}
                     }
+                }
+
+                if (totalFailures >= 6) {
+                    System.out.println("[SpatialStream-Receiver] Stream ended or unreachable for screen " + screen.getId() + ", exiting live view.");
+                    running = false;
+                    RECEIVERS.remove(screen.getId(), this);
+                    Minecraft.getInstance().execute(() -> {
+                        screen.isStreamViewer = false;
+                        if (!screen.isClosing && !screen.isFullyClosed() && screen.currentUrl != null && screen.currentUrl.startsWith("spatialstream://")) {
+                            String restoreUrl = (screen.originalWebUrl != null && !screen.originalWebUrl.startsWith("spatialstream://"))
+                                ? screen.originalWebUrl
+                                : "https://www.google.com";
+                            screen.loadUrl(restoreUrl, false);
+                        }
+                    });
+                    break;
                 }
 
                 if (running && !screen.isClosing && !screen.isFullyClosed()) {

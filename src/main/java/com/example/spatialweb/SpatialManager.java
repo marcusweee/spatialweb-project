@@ -19,10 +19,12 @@ import java.util.UUID;
 
 @Environment(EnvType.CLIENT)
 public class SpatialManager {
-    public static final List<SpatialScreen> SCREENS = new ArrayList<>();
+    public static final List<SpatialScreen> SCREENS = new java.util.concurrent.CopyOnWriteArrayList<>();
     public static SpatialScreen.RayHit currentHit = null;
     public static SpatialScreen activeManipulatedScreen = null;
     public static SpatialScreen keyboardFocusedScreen = null;
+    public static boolean forcedKeyboardMode = false;
+    private static boolean wasPauseFollowHeld = false;
 
     // Client-side personal audio settings (independent per player, not synced over multiplayer network)
     private static final java.util.Map<UUID, Float> LOCAL_SCREEN_VOLUMES = new java.util.concurrent.ConcurrentHashMap<>();
@@ -240,7 +242,9 @@ public class SpatialManager {
         }
 
         if (keyboardFocusedScreen != null) {
-            keyboardFocusedScreen.updateTextInputFocus();
+            if (!forcedKeyboardMode) {
+                keyboardFocusedScreen.updateTextInputFocus();
+            }
         } else if (currentHit != null && currentHit.zone() == SpatialScreen.HitZone.WEB) {
             currentHit.screen().updateTextInputFocus();
         }
@@ -259,23 +263,39 @@ public class SpatialManager {
 
         double maxRenderDist = SpatialWorldRenderer.getMaxRenderDistance(client);
         String currentDim = (client.level != null) ? client.level.dimension().identifier().toString() : null;
+        float partialTick = client.getDeltaTracker().getGameTimeDeltaPartialTick(true);
+        boolean pauseFollowHeld = SpatialWebClient.pauseFollowKey != null && SpatialWebClient.pauseFollowKey.isDown();
+        if (wasPauseFollowHeld && !pauseFollowHeld) {
+            for (SpatialScreen screen : SCREENS) {
+                if (screen.isFollowingPlayer) {
+                    screen.refreshFollowAnchorFromPlayer();
+                }
+            }
+        }
+        wasPauseFollowHeld = pauseFollowHeld;
 
         for (SpatialScreen screen : SCREENS) {
-            if (screen.isFollowingPlayer && screen != activeManipulatedScreen) {
+            if (screen.isFollowingPlayer && screen != activeManipulatedScreen && !pauseFollowHeld) {
                 if (currentDim != null) {
                     screen.dimension = currentDim;
                 }
-                Vec3 targetPos = null;
+                net.minecraft.world.entity.player.Player targetPlayer = null;
                 if (screen.followingPlayerUuid != null && client.level != null) {
-                    var followed = client.level.getPlayerByUUID(screen.followingPlayerUuid);
-                    if (followed != null) {
-                        targetPos = followed.position();
-                    }
+                    targetPlayer = client.level.getPlayerByUUID(screen.followingPlayerUuid);
                 }
-                if (targetPos == null) {
-                    targetPos = client.player.position();
+                if (targetPlayer == null) {
+                    targetPlayer = client.player;
                 }
-                screen.updateFollow(targetPos, frameDt);
+                screen.updateFollow(
+                    targetPlayer.getPosition(partialTick),
+                    targetPlayer.getEyePosition(partialTick),
+                    targetPlayer.getViewYRot(partialTick),
+                    targetPlayer.getViewXRot(partialTick),
+                    frameDt
+                );
+                if (screen.isFollowingFacing && (screen.followingPlayerUuid == null || screen.followingPlayerUuid.equals(client.player.getUUID()))) {
+                    com.example.spatialweb.network.SpatialClientNetworking.sendThrottledUpdateTransform(screen);
+                }
             }
         }
 
@@ -405,6 +425,37 @@ public class SpatialManager {
         Minecraft client = Minecraft.getInstance();
 
         if (action == InputConstants.PRESS) {
+            if (button == InputConstants.MOUSE_BUTTON_MIDDLE) {
+                if (screen.isStreamViewer || screen.browser == null) {
+                    return true;
+                }
+                if (!screen.canLocalPlayerInteract()) {
+                    notifyLocked(client, screen);
+                    return true;
+                }
+                if (keyboardFocusedScreen == screen && forcedKeyboardMode) {
+                    unfocusKeyboard(true);
+                    if (client.player != null) {
+                        client.player.playSound(net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK.value(), 0.8f, 0.85f);
+                        client.player.sendOverlayMessage(
+                            net.minecraft.network.chat.Component.literal("§b[SpatialWeb] §fForced Keyboard Mode: §7OFF")
+                        );
+                    }
+                } else {
+                    forcedKeyboardMode = true;
+                    focusKeyboard(screen);
+                    if (zone == SpatialScreen.HitZone.WEB) {
+                        screen.moveMouseIfChanged(bx, by);
+                    }
+                    if (client.player != null) {
+                        client.player.playSound(net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK.value(), 0.8f, 1.35f);
+                        client.player.sendOverlayMessage(
+                            net.minecraft.network.chat.Component.literal("§b[SpatialWeb] §fForced Keyboard Mode: §aON §7(ESC or Middle-Click to exit)")
+                        );
+                    }
+                }
+                return true;
+            }
             if (button == InputConstants.MOUSE_BUTTON_LEFT) {
                 if (zone == SpatialScreen.HitZone.LOCK_BUTTON) {
                     unfocusKeyboard(true);
@@ -564,17 +615,17 @@ public class SpatialManager {
                         notifyLocked(client, screen);
                         return true;
                     }
-                    screen.toggleFollowMode();
+                    screen.toggleFollowFacingMode();
                     if (client.player != null) {
                         client.player.playSound(
                             net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK.value(),
                             1.0f,
-                            screen.isFollowingPlayer ? 1.35f : 0.85f
+                            screen.isFollowingPlayer ? 1.45f : 0.85f
                         );
                         client.player.sendOverlayMessage(
                             net.minecraft.network.chat.Component.literal(
                                 screen.isFollowingPlayer
-                                    ? "§b[SpatialWeb] §fFollow Mode: §aON"
+                                    ? "§b[SpatialWeb] §fFollow + Facing: §aON"
                                     : "§b[SpatialWeb] §fFollow Mode: §7OFF"
                             )
                         );
@@ -619,6 +670,8 @@ public class SpatialManager {
                     }
                 }
             }
+        } else if (action == InputConstants.RELEASE && button == InputConstants.MOUSE_BUTTON_MIDDLE) {
+            return true;
         } else if (action == InputConstants.RELEASE && zone == SpatialScreen.HitZone.WEB && screen.browser != null) {
             screen.moveMouseIfChanged(bx, by);
             screen.browser.onMouseReleased(new MouseButtonEvent(bx, by, buttonInfo));
@@ -632,7 +685,7 @@ public class SpatialManager {
     private static void handleWebClick(SpatialScreen screen, int bx, int by, MouseButtonInfo buttonInfo) {
         screen.lastWebClickAtMs = System.currentTimeMillis();
         boolean isTextCursor = screen.browser.getCursorType() == CursorTypes.IBEAM;
-        if (isTextCursor) {
+        if (isTextCursor || (forcedKeyboardMode && keyboardFocusedScreen == screen)) {
             focusKeyboard(screen);
         } else {
             if (keyboardFocusedScreen != null) {
@@ -661,7 +714,7 @@ public class SpatialManager {
                         screen.browser.setFocus(false);
                     }
                 } else {
-                    if (keyboardFocusedScreen == screen && elapsedSinceClick > 80L) {
+                    if (!forcedKeyboardMode && keyboardFocusedScreen == screen && elapsedSinceClick > 80L) {
                         unfocusKeyboard(false);
                     }
                 }
@@ -807,6 +860,7 @@ public class SpatialManager {
     public static void unfocusKeyboard(boolean blurDom) {
         SpatialScreen prev = keyboardFocusedScreen;
         keyboardFocusedScreen = null;
+        forcedKeyboardMode = false;
         if (prev != null) {
             prev.flushPendingDebouncedUrl();
             prev.lastWebClickAtMs = 0L;

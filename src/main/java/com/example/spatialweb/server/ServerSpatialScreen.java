@@ -29,6 +29,11 @@ public class ServerSpatialScreen {
     public int highlightColor = 0xFFFFFF;
     public int chromeColor = 0xFFFFFF;
 
+    public transient volatile boolean voiceMicNearby = false;
+    public transient volatile float voiceAudioMaxDist = 24.0f;
+    public transient volatile boolean voiceCamEnabled = false;
+    public transient volatile UUID voiceSubscriberUuid = null;
+
     public ServerSpatialScreen(
         UUID id,
         String dimension,

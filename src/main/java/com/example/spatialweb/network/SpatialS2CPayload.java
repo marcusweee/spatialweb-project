@@ -29,7 +29,8 @@ public record SpatialS2CPayload(
         SCREEN_DELETED,
         ACTION_MESSAGE,
         SYNC_MEDIA,
-        UPDATE_CUSTOMIZATION
+        UPDATE_CUSTOMIZATION,
+        VOICE_RELAY_OPUS
     }
 
     public static final Type<SpatialS2CPayload> TYPE = new Type<>(

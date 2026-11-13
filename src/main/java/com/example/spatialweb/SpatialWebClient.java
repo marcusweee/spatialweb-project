@@ -20,6 +20,7 @@ public class SpatialWebClient implements ClientModInitializer {
     public static KeyMapping spawnKey;
     public static KeyMapping deleteKey;
     public static KeyMapping deleteAllKey;
+    public static KeyMapping pauseFollowKey;
 
     private static MCEFApi.Initialization initMcef() {
         SpatialBrowserKeyBridge.configureCefBeforeInit();
@@ -43,6 +44,9 @@ public class SpatialWebClient implements ClientModInitializer {
         deleteAllKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
             "key.spatialweb.delete_all", InputConstants.Type.KEYBOARD, SpatialConfig.INSTANCE.deleteAllKey, CATEGORY
         ));
+        pauseFollowKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+            "key.spatialweb.pause_follow", InputConstants.Type.KEYBOARD, SpatialConfig.INSTANCE.pauseFollowKey, CATEGORY
+        ));
         SpatialWorldRenderer.register();
         SpatialClientNetworking.initClient();
 
@@ -60,6 +64,7 @@ public class SpatialWebClient implements ClientModInitializer {
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             SpatialManager.tick(client);
+            SpatialVoiceCamBridge.tick(client);
             if (!SpatialManager.isTextInputFocused()) {
                 while (spawnKey.consumeClick()) {
                     SpatialManager.spawnScreenInFrontOfPlayer(client);

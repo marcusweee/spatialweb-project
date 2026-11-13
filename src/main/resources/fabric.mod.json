@@ -13,6 +13,9 @@
     ],
     "client": [
       "com.example.spatialweb.SpatialWebClient"
+    ],
+    "voicechat": [
+      "com.example.spatialweb.VoicechatVirtualMicPlugin"
     ]
   },
   "mixins": [

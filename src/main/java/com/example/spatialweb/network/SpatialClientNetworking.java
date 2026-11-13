@@ -2,6 +2,7 @@ package com.example.spatialweb.network;
 
 import com.example.spatialweb.SpatialManager;
 import com.example.spatialweb.SpatialScreen;
+import com.example.spatialweb.SpatialVoiceMicBridge;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
@@ -117,7 +118,39 @@ public class SpatialClientNetworking {
                     SpatialManager.updateScreenCustomizationFromServer(payload.screenData());
                 }
             }
+            case VOICE_RELAY_OPUS -> {
+                if (payload.targetScreenId() != null && payload.message() != null) {
+                    int sep = payload.message().indexOf('|');
+                    if (sep > 0) {
+                        try {
+                            byte[] opus = java.util.Base64.getDecoder().decode(payload.message().substring(0, sep));
+                            float gain = Float.parseFloat(payload.message().substring(sep + 1));
+                            SpatialVoiceMicBridge.onServerRelayedOpus(payload.targetScreenId(), opus, gain);
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            }
         }
+    }
+
+    public static void sendVoiceDeviceState(SpatialScreen screen) {
+        if (screen == null || !ClientPlayNetworking.canSend(SpatialC2SPayload.TYPE)) {
+            return;
+        }
+        boolean micNearby = !screen.isClosing && !screen.isFullyClosed()
+            && screen.voiceMicMode == SpatialScreen.VoiceMicMode.NEARBY;
+        boolean camOn = !screen.isClosing && !screen.isFullyClosed() && screen.voiceCamEnabled;
+        SpatialC2SPayload payload = new SpatialC2SPayload(
+            SpatialC2SPayload.Action.VOICE_DEVICE_STATE,
+            screen.id,
+            "",
+            0, 0, 0,
+            (float) screen.camViewChunks, 0, 0,
+            screen.audioMaxDistance, camOn ? 1.0f : 0.0f,
+            micNearby,
+            0, 0, 0
+        );
+        ClientPlayNetworking.send(payload);
     }
 
     public static void sendCreateScreen(SpatialScreen screen) {

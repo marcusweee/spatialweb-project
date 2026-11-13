@@ -29,8 +29,60 @@ public class SpatialScreen {
     public MCEFBrowser browser;
     public volatile Throwable browserError;
     public String currentUrl;
+    public enum VoiceMicMode {
+        OFF("Off"),
+        NEARBY("Nearby + Me"),
+        OWNER_ONLY("Owner Only");
+
+        public final String label;
+        VoiceMicMode(String label) {
+            this.label = label;
+        }
+        public VoiceMicMode next() {
+            VoiceMicMode[] vals = values();
+            return vals[(ordinal() + 1) % vals.length];
+        }
+    }
+
+    public enum CamResolution {
+        P360("360p", 640, 360),
+        P720("720p", 1280, 720),
+        P1080("1080p", 1920, 1080);
+
+        public final String label;
+        public final int width;
+        public final int height;
+        CamResolution(String label, int width, int height) {
+            this.label = label;
+            this.width = width;
+            this.height = height;
+        }
+        public CamResolution next() {
+            CamResolution[] vals = values();
+            return vals[(ordinal() + 1) % vals.length];
+        }
+    }
+
+    public enum CamFps {
+        FPS_15(15),
+        FPS_30(30),
+        FPS_60(60);
+
+        public final int fps;
+        CamFps(int fps) { this.fps = fps; }
+        public CamFps next() {
+            CamFps[] vals = values();
+            return vals[(ordinal() + 1) % vals.length];
+        }
+    }
+
     public volatile boolean isStreamViewer = false;
     public volatile boolean isStreamBroadcasting = false;
+    public volatile VoiceMicMode voiceMicMode = VoiceMicMode.OFF;
+    public volatile boolean voiceCamEnabled = false;
+    public volatile CamResolution camResolution = CamResolution.P360;
+    public volatile CamFps camFps = CamFps.FPS_15;
+    public volatile int camViewChunks = 6;
     public volatile String originalWebUrl = "https://www.google.com";
     public com.mojang.renderpearl.api.textures.GpuTexture streamTexture;
     public com.mojang.renderpearl.api.textures.GpuTextureView streamTextureView;
@@ -99,9 +151,16 @@ public class SpatialScreen {
     public float axisBaselineDeg = 0.0f;
     public float axisDeltaDeg = 0.0f;
 
-    // Follow mode: follows player position strictly, preserving user-set orientation
+    // Follow mode: follows player position (and optionally facing direction)
     public boolean isFollowingPlayer = false;
+    public boolean isFollowingFacing = false;
     public Vec3 followOffset = null;
+    public Vec3 followFacingLocalOffset = null;
+    public final Quaternionf followFacingRelRot = new Quaternionf();
+    private boolean hasPreFollowRotation = false;
+    private float preFollowYawDeg = 0.0f;
+    private float preFollowPitchDeg = 0.0f;
+    private float preFollowRollDeg = 0.0f;
     public float followButtonHoverProgress = 0.0f;
 
     // Block grid snapping (1 = per block, 2 = per half-block, 4 = per quarter-block, etc.)
@@ -468,15 +527,17 @@ public class SpatialScreen {
         return "https://www.google.com/search?q=" + URLEncoder.encode(trimmed, StandardCharsets.UTF_8);
     }
 
-    public void updateSpatialAudio(Vec3 eyePos, Vec3 lookVec, float masterSoundVolume, double maxRenderDist) {
-        if (browser == null) return;
-        long now = System.currentTimeMillis();
-        if (now - lastAudioUpdateMs < 40L) return;
-
-        // Closest point on the 3D screen surface to the player's ears
-        double relX = eyePos.x - position.x;
-        double relY = eyePos.y - position.y;
-        double relZ = eyePos.z - position.z;
+    /**
+     * Computes the distance-based volume gain [0.0, 1.0] from a world position
+     * to the closest point on this screen surface using {@link #audioMaxDistance}.
+     */
+    public float computeAudioDistanceGain(Vec3 listenerOrSpeakerPos) {
+        if (listenerOrSpeakerPos == null || position == null || rightVec == null || upVec == null) {
+            return 0.0f;
+        }
+        double relX = listenerOrSpeakerPos.x - position.x;
+        double relY = listenerOrSpeakerPos.y - position.y;
+        double relZ = listenerOrSpeakerPos.z - position.z;
 
         double localX = Math.clamp(relX * rightVec.x + relY * rightVec.y + relZ * rightVec.z, -width * 0.5, width * 0.5);
         double localY = Math.clamp(relX * upVec.x + relY * upVec.y + relZ * upVec.z, -height * 0.5, height * 0.5);
@@ -485,23 +546,33 @@ public class SpatialScreen {
         double closestY = position.y + rightVec.y * localX + upVec.y * localY;
         double closestZ = position.z + rightVec.z * localX + upVec.z * localY;
 
-        double dx = closestX - eyePos.x;
-        double dy = closestY - eyePos.y;
-        double dz = closestZ - eyePos.z;
+        double dx = closestX - listenerOrSpeakerPos.x;
+        double dy = closestY - listenerOrSpeakerPos.y;
+        double dz = closestZ - listenerOrSpeakerPos.z;
         double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
 
         float maxDist = Math.max(3.0f, audioMaxDistance);
         float refDist = Math.min(1.8f, maxDist * 0.25f);
-        float distGain;
         if (dist >= maxDist) {
-            distGain = 0.0f;
-        } else if (dist <= refDist) {
-            distGain = 1.0f;
-        } else {
-            float norm = (float) ((dist - refDist) / (maxDist - refDist));
-            float inv = 1.0f - norm;
-            distGain = inv * inv;
+            return 0.0f;
         }
+        if (dist <= refDist) {
+            return 1.0f;
+        }
+        float norm = (float) ((dist - refDist) / (maxDist - refDist));
+        float inv = 1.0f - norm;
+        return inv * inv;
+    }
+
+    public void updateSpatialAudio(Vec3 eyePos, Vec3 lookVec, float masterSoundVolume, double maxRenderDist) {
+        if (browser == null) return;
+        long now = System.currentTimeMillis();
+        if (now - lastAudioUpdateMs < 40L) return;
+
+        double relX = eyePos.x - position.x;
+        double relY = eyePos.y - position.y;
+        double relZ = eyePos.z - position.z;
+        float distGain = computeAudioDistanceGain(eyePos);
 
         // Subtle muffling when standing behind the back of the screen
         double normalDot = relX * normalVec.x + relY * normalVec.y + relZ * normalVec.z;
@@ -721,9 +792,7 @@ public class SpatialScreen {
             Vec3 rawPos = eye.add(dir.scale(newDist));
             this.position = gridSnapEnabled ? snapVec3ToBlockGrid(rawPos, gridSubdivisions) : rawPos;
             this.dragDistance = newDist;
-            if (this.isFollowingPlayer && client.player != null) {
-                this.followOffset = this.position.subtract(client.player.position());
-            }
+            refreshFollowAnchorFromPlayer();
             SpatialSessionManager.markDirty();
             com.example.spatialweb.network.SpatialClientNetworking.sendThrottledUpdateTransform(this);
         }
@@ -736,7 +805,9 @@ public class SpatialScreen {
         this.activeResizeCorner = HitZone.NONE;
         this.isMinimized = false;
         this.isFollowingPlayer = false;
+        this.isFollowingFacing = false;
         this.followOffset = null;
+        this.followFacingLocalOffset = null;
     }
 
     public boolean isFullyClosed() {
@@ -1058,7 +1129,14 @@ public class SpatialScreen {
     }
 
     public void cycleRotationAxis() {
+        boolean wasFollowing = this.isFollowingPlayer;
         this.isFollowingPlayer = false;
+        this.isFollowingFacing = false;
+        this.followOffset = null;
+        this.followFacingLocalOffset = null;
+        if (wasFollowing) {
+            restoreAfterFollowStop();
+        }
         currentRotAxis = switch (currentRotAxis) {
             case NONE -> RotAxis.X;
             case X -> RotAxis.Y;
@@ -1131,6 +1209,35 @@ public class SpatialScreen {
         return Math.round(degrees / safeStep) * safeStep;
     }
 
+    public void resetRotation() {
+        this.yawDeg = 0.0f;
+        this.pitchDeg = 0.0f;
+        this.rollDeg = 0.0f;
+        this.axisDeltaDeg = 0.0f;
+        this.preFollowYawDeg = 0.0f;
+        this.preFollowPitchDeg = 0.0f;
+        this.preFollowRollDeg = 0.0f;
+        updateRotationFromAngles();
+        if (this.isFollowingFacing) {
+            refreshFollowAnchorFromPlayer();
+        }
+        SpatialSessionManager.markDirty();
+        com.example.spatialweb.network.SpatialClientNetworking.sendUpdateTransform(this);
+    }
+
+    private void restoreAfterFollowStop() {
+        if (this.hasPreFollowRotation) {
+            this.yawDeg = this.preFollowYawDeg;
+            this.pitchDeg = this.preFollowPitchDeg;
+            this.rollDeg = this.preFollowRollDeg;
+            this.hasPreFollowRotation = false;
+            updateRotationFromAngles();
+        }
+        if (this.gridSnapEnabled) {
+            snapPositionToGrid();
+        }
+    }
+
     public void snapPositionToGrid() {
         if (!gridSnapEnabled) return;
         this.position = snapVec3ToBlockGrid(this.position, this.gridSubdivisions);
@@ -1157,12 +1264,7 @@ public class SpatialScreen {
             Vec3 hit = rayOrigin.add(rayDir.scale(dragDistance));
             Vec3 rawPos = hit.add(moveGrabOffset == null ? Vec3.ZERO : moveGrabOffset);
             this.position = gridSnapEnabled ? snapVec3ToBlockGrid(rawPos, gridSubdivisions) : rawPos;
-            if (this.isFollowingPlayer) {
-                Minecraft client = Minecraft.getInstance();
-                if (client.player != null) {
-                    this.followOffset = this.position.subtract(client.player.position());
-                }
-            }
+            refreshFollowAnchorFromPlayer();
         } else if (activeResizeCorner != HitZone.NONE && resizeAnchor != null) {
             Vector3f n = normalVec;
             double denom = rayDir.x * n.x + rayDir.y * n.y + rayDir.z * n.z;
@@ -1205,12 +1307,7 @@ public class SpatialScreen {
                         r.z * (signX * targetW * 0.5) + u.z * (signY * targetH * 0.5)
                     );
 
-                    if (this.isFollowingPlayer) {
-                        Minecraft client = Minecraft.getInstance();
-                        if (client.player != null) {
-                            this.followOffset = this.position.subtract(client.player.position());
-                        }
-                    }
+                    refreshFollowAnchorFromPlayer();
 
                     syncBrowserSizeThrottled(false);
                 }
@@ -1289,18 +1386,45 @@ public class SpatialScreen {
         if (wasResizing) {
             syncBrowserSizeThrottled(true);
         }
-        if (this.isFollowingPlayer) {
-            Minecraft client = Minecraft.getInstance();
-            if (client.player != null) {
-                this.followOffset = this.position.subtract(client.player.position());
-            }
-        }
+        refreshFollowAnchorFromPlayer();
         SpatialSessionManager.markDirty();
         com.example.spatialweb.network.SpatialClientNetworking.sendThrottledUpdateTransform(this);
     }
 
+    private static Quaternionf playerViewBasis(float yawDeg, float pitchDeg) {
+        // Horizontal yaw only so Follow + Facing stays level and ignores looking up/down
+        return new Quaternionf()
+            .rotateY((float) Math.toRadians(-yawDeg));
+    }
+
+    private void captureFollowFacingAnchor(Vec3 eyePos, float playerYaw, float playerPitch) {
+        Quaternionf playerBasis = playerViewBasis(playerYaw, playerPitch);
+        Quaternionf invBasis = new Quaternionf(playerBasis).conjugate();
+        Vec3 worldOffset = this.position.subtract(eyePos);
+        Vector3f localOff = new Vector3f((float) worldOffset.x, (float) worldOffset.y, (float) worldOffset.z);
+        invBasis.transform(localOff);
+        this.followFacingLocalOffset = new Vec3(localOff.x, localOff.y, localOff.z);
+        this.followFacingRelRot.set(invBasis).mul(this.rotation);
+    }
+
+    public void refreshFollowAnchorFromPlayer() {
+        if (!this.isFollowingPlayer) {
+            return;
+        }
+        Minecraft client = Minecraft.getInstance();
+        if (client.player != null) {
+            float pt = client.getDeltaTracker().getGameTimeDeltaPartialTick(true);
+            this.followOffset = this.position.subtract(client.player.getPosition(pt));
+            if (this.isFollowingFacing) {
+                captureFollowFacingAnchor(client.player.getEyePosition(pt), client.player.getViewYRot(pt), client.player.getViewXRot(pt));
+            }
+        }
+    }
+
     public void toggleFollowMode() {
         this.isFollowingPlayer = !this.isFollowingPlayer;
+        this.isFollowingFacing = false;
+        this.followFacingLocalOffset = null;
         if (this.isFollowingPlayer) {
             Minecraft client = Minecraft.getInstance();
             if (client.player != null) {
@@ -1308,13 +1432,85 @@ public class SpatialScreen {
             }
         } else {
             this.followOffset = null;
+            restoreAfterFollowStop();
+        }
+        SpatialSessionManager.markDirty();
+        com.example.spatialweb.network.SpatialClientNetworking.sendThrottledUpdateTransform(this);
+    }
+
+    public void toggleFollowFacingMode() {
+        if (this.isFollowingPlayer && this.isFollowingFacing) {
+            this.isFollowingPlayer = false;
+            this.isFollowingFacing = false;
+            this.followOffset = null;
+            this.followFacingLocalOffset = null;
+            restoreAfterFollowStop();
+        } else {
+            if (!this.isFollowingFacing) {
+                this.preFollowYawDeg = this.yawDeg;
+                this.preFollowPitchDeg = this.pitchDeg;
+                this.preFollowRollDeg = this.rollDeg;
+                this.hasPreFollowRotation = true;
+            }
+            this.isFollowingPlayer = true;
+            this.isFollowingFacing = true;
+            Minecraft client = Minecraft.getInstance();
+            if (client.player != null) {
+                float pt = client.getDeltaTracker().getGameTimeDeltaPartialTick(true);
+                this.followOffset = this.position.subtract(client.player.getPosition(pt));
+                captureFollowFacingAnchor(client.player.getEyePosition(pt), client.player.getViewYRot(pt), client.player.getViewXRot(pt));
+            }
         }
         SpatialSessionManager.markDirty();
         com.example.spatialweb.network.SpatialClientNetworking.sendThrottledUpdateTransform(this);
     }
 
     public void updateFollow(Vec3 playerPos, float dt) {
+        updateFollow(playerPos, playerPos.add(0.0, 1.62, 0.0), 0.0f, 0.0f, dt);
+    }
+
+    public void updateFollow(Vec3 playerPos, Vec3 eyePos, float playerYaw, float playerPitch, float dt) {
         if (!isFollowingPlayer || isClosing || isDraggingMove || activeResizeCorner != HitZone.NONE) {
+            return;
+        }
+
+        if (isFollowingFacing) {
+            if (followFacingLocalOffset == null) {
+                captureFollowFacingAnchor(eyePos, playerYaw, playerPitch);
+            }
+            Quaternionf playerBasis = playerViewBasis(playerYaw, playerPitch);
+            Vector3f rotatedOff = new Vector3f(
+                (float) followFacingLocalOffset.x,
+                (float) followFacingLocalOffset.y,
+                (float) followFacingLocalOffset.z
+            );
+            playerBasis.transform(rotatedOff);
+            Vec3 targetPos = eyePos.add(rotatedOff.x, rotatedOff.y, rotatedOff.z);
+            Quaternionf targetRot = new Quaternionf(playerBasis).mul(followFacingRelRot);
+
+            double distSq = this.position.distanceToSqr(targetPos);
+            if (distSq > 1024.0) {
+                this.position = targetPos;
+                this.rotation.set(targetRot);
+            } else {
+                double posLerp = 1.0 - Math.exp(-9.0 * dt);
+                this.position = new Vec3(
+                    this.position.x + (targetPos.x - this.position.x) * posLerp,
+                    this.position.y + (targetPos.y - this.position.y) * posLerp,
+                    this.position.z + (targetPos.z - this.position.z) * posLerp
+                );
+                float rotLerp = (float) (1.0 - Math.exp(-8.5 * dt));
+                this.rotation.nlerp(targetRot, rotLerp);
+            }
+
+            this.rotation.transform(1.0f, 0.0f, 0.0f, this.rightVec);
+            this.rotation.transform(0.0f, 1.0f, 0.0f, this.upVec);
+            this.rotation.transform(0.0f, 0.0f, 1.0f, this.normalVec);
+            Vector3f euler = this.rotation.getEulerAnglesYXZ(new Vector3f());
+            this.pitchDeg = (float) Math.toDegrees(euler.x);
+            this.yawDeg = (float) Math.toDegrees(euler.y);
+            this.rollDeg = (float) Math.toDegrees(euler.z);
+            this.followOffset = this.position.subtract(playerPos);
             return;
         }
 
@@ -1331,8 +1527,8 @@ public class SpatialScreen {
             return;
         }
 
-        // Smooth glide following the player's world position
-        double posLerp = Math.clamp(14.0 * dt, 0.0, 1.0);
+        // Smooth glide following the player's world position (frame-rate independent exponential damping)
+        double posLerp = 1.0 - Math.exp(-10.0 * dt);
         this.position = new Vec3(
             this.position.x + (targetPos.x - this.position.x) * posLerp,
             this.position.y + (targetPos.y - this.position.y) * posLerp,
@@ -1362,6 +1558,12 @@ public class SpatialScreen {
 
     public void close() {
         this.isClosing = true;
+        if (voiceMicMode != VoiceMicMode.OFF) {
+            SpatialVoiceMicBridge.onScreenClosed(this);
+        }
+        if (voiceCamEnabled) {
+            SpatialVoiceCamBridge.onScreenClosed(this);
+        }
         if (isStreamBroadcasting) {
             SpatialStreamManager.stopBroadcasting(this);
         }
