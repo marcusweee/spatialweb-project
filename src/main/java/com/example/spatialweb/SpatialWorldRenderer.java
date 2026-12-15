@@ -199,6 +199,7 @@ public final class SpatialWorldRenderer {
     private static final ArrayDeque<List<GpuBuffer>> IN_FLIGHT = new ArrayDeque<>();
     private static final List<SpatialScreen> VISIBLE_SCREENS = new ArrayList<>();
     private static final List<SpatialCallManager.RemoteTile> REMOTE_TILES_SCRATCH = new ArrayList<>();
+    private static final List<GpuBuffer> FALLBACK_BUFFERS_SCRATCH = new ArrayList<>();
     private static final Matrix4f VIEW_MATRIX = new Matrix4f();
 
     private static boolean cachedShaderInUse = false;
@@ -307,7 +308,8 @@ public final class SpatialWorldRenderer {
         Matrix4f view = VIEW_MATRIX.set(camera.viewRotationMatrix);
         var dynamicTransform = RenderSystem.getDynamicUniforms().writeTransform(view);
         var sampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
-        List<GpuBuffer> frameBuffers = null;
+        List<GpuBuffer> frameBuffers = FALLBACK_BUFFERS_SCRATCH;
+        frameBuffers.clear();
 
         if (shaderActive) {
             for (SpatialScreen screen : visibleScreens) {
@@ -320,13 +322,11 @@ public final class SpatialWorldRenderer {
                     if (appendBackingQuad(backingVertices, screen, cameraPosition, maxRenderDist)) {
                         try (MeshData backingMesh = backingVertices.build()) {
                             if (backingMesh != null) {
-                                if (frameBuffers == null) frameBuffers = new ArrayList<>();
                                 GpuBufferSlice backingSlice = uploadVertices(activeRing, backingMesh.vertexBuffer(), "spatialweb screen backing vertices", frameBuffers);
                                 drawBacking(dynamicTransform, backingSlice, backingMesh.drawState().indexCount(), true, activePass);
                             }
                         }
                     }
-                    if (frameBuffers == null) frameBuffers = new ArrayList<>();
                     drawSingleTexturedScreen(screen, cameraPosition, maxRenderDist, dynamicTransform, sampler, activeRing, frameBuffers, true, activePass);
                 }
 
@@ -338,7 +338,6 @@ public final class SpatialWorldRenderer {
                 appendScreenChrome(chromeVertices, screen, cameraPosition, maxRenderDist);
                 try (MeshData chromeMesh = chromeVertices.build()) {
                     if (chromeMesh != null) {
-                        if (frameBuffers == null) frameBuffers = new ArrayList<>();
                         GpuBufferSlice chromeSlice = uploadVertices(activeRing, chromeMesh.vertexBuffer(), "spatialweb chrome vertices", frameBuffers);
                         drawColored(dynamicTransform, chromeSlice, chromeMesh.drawState().indexCount(), true, activePass);
                     }
@@ -360,7 +359,6 @@ public final class SpatialWorldRenderer {
             if (hasBacking) {
                 try (MeshData backingMesh = backingVertices.build()) {
                     if (backingMesh != null) {
-                        if (frameBuffers == null) frameBuffers = new ArrayList<>();
                         GpuBufferSlice backingSlice = uploadVertices(activeRing, backingMesh.vertexBuffer(), "spatialweb screen backing vertices", frameBuffers);
                         drawBacking(
                             dynamicTransform,
@@ -375,7 +373,6 @@ public final class SpatialWorldRenderer {
 
             // 2. Main textured browser quads (individual per-screen textures)
             for (SpatialScreen screen : visibleScreens) {
-                if (frameBuffers == null) frameBuffers = new ArrayList<>();
                 drawSingleTexturedScreen(screen, cameraPosition, maxRenderDist, dynamicTransform, sampler, activeRing, frameBuffers, false, activePass);
             }
 
@@ -390,15 +387,15 @@ public final class SpatialWorldRenderer {
             }
             try (MeshData chromeMesh = chromeVertices.build()) {
                 if (chromeMesh != null) {
-                    if (frameBuffers == null) frameBuffers = new ArrayList<>();
                     GpuBufferSlice chromeSlice = uploadVertices(activeRing, chromeMesh.vertexBuffer(), "spatialweb chrome vertices", frameBuffers);
                     drawColored(dynamicTransform, chromeSlice, chromeMesh.drawState().indexCount(), false, activePass);
                 }
             }
         }
 
-        if (frameBuffers != null && !frameBuffers.isEmpty()) {
-            IN_FLIGHT.addLast(frameBuffers);
+        if (!frameBuffers.isEmpty()) {
+            IN_FLIGHT.addLast(new ArrayList<>(frameBuffers));
+            frameBuffers.clear();
         }
         while (IN_FLIGHT.size() > VERTEX_RING_FRAMES) {
             IN_FLIGHT.removeFirst().forEach(GpuBuffer::close);
@@ -483,16 +480,11 @@ public final class SpatialWorldRenderer {
         float minAlphaScale = 1.0f - smoothstep(0.70f, 1.0f, minP);
 
         Vec3 center = localPoint(screen.position.subtract(cameraPosition), right, up, 0.0f, liftY);
-        Vec3 topLeft = localPoint(center, right, up, -curHalfW, curTopY);
-        Vec3 topRight = localPoint(center, right, up, curHalfW, curTopY);
-        Vec3 bottomRight = localPoint(center, right, up, curHalfW, curBottomY);
-        Vec3 bottomLeft = localPoint(center, right, up, -curHalfW, curBottomY);
-
         int backingColor = scaleAlpha(0xFF141416, lifeAlpha * minAlphaScale);
-        addColorVertex(backingVertices, topLeft, backingColor);
-        addColorVertex(backingVertices, bottomLeft, backingColor);
-        addColorVertex(backingVertices, bottomRight, backingColor);
-        addColorVertex(backingVertices, topRight, backingColor);
+        addLocalColorVertex(backingVertices, center, right, up, -curHalfW, curTopY, backingColor);
+        addLocalColorVertex(backingVertices, center, right, up, -curHalfW, curBottomY, backingColor);
+        addLocalColorVertex(backingVertices, center, right, up, curHalfW, curBottomY, backingColor);
+        addLocalColorVertex(backingVertices, center, right, up, curHalfW, curTopY, backingColor);
         return true;
     }
 
@@ -565,20 +557,15 @@ public final class SpatialWorldRenderer {
             return;
         }
         if (screen.getActiveTextureView() == null) return;
-        Vec3 topLeft = localPoint(center, right, up, -curHalfW, curTopY);
-        Vec3 topRight = localPoint(center, right, up, curHalfW, curTopY);
-        Vec3 bottomRight = localPoint(center, right, up, curHalfW, curBottomY);
-        Vec3 bottomLeft = localPoint(center, right, up, -curHalfW, curBottomY);
-
         BufferBuilder vertices = new BufferBuilder(
             VERTEX_BYTES,
             PrimitiveTopology.QUADS,
             DefaultVertexFormat.POSITION_TEX_COLOR
         );
-        addVertex(vertices, topLeft, 0.0f, 0.0f, screenQuadColor);
-        addVertex(vertices, bottomLeft, 0.0f, 1.0f, screenQuadColor);
-        addVertex(vertices, bottomRight, 1.0f, 1.0f, screenQuadColor);
-        addVertex(vertices, topRight, 1.0f, 0.0f, screenQuadColor);
+        addLocalTexVertex(vertices, center, right, up, -curHalfW, curTopY, 0.0f, 0.0f, screenQuadColor);
+        addLocalTexVertex(vertices, center, right, up, -curHalfW, curBottomY, 0.0f, 1.0f, screenQuadColor);
+        addLocalTexVertex(vertices, center, right, up, curHalfW, curBottomY, 1.0f, 1.0f, screenQuadColor);
+        addLocalTexVertex(vertices, center, right, up, curHalfW, curTopY, 1.0f, 0.0f, screenQuadColor);
 
         try (MeshData mesh = vertices.buildOrThrow()) {
             GpuBufferSlice vertexSlice = uploadVertices(ringSlot, mesh.vertexBuffer(), "spatialweb screen vertices", frameBuffers);
@@ -776,20 +763,15 @@ public final class SpatialWorldRenderer {
         RenderPass activePass
     ) {
         if (textureView == null) return;
-        Vec3 tl = localPoint(center, right, up, x0, y1);
-        Vec3 bl = localPoint(center, right, up, x0, y0);
-        Vec3 br = localPoint(center, right, up, x1, y0);
-        Vec3 tr = localPoint(center, right, up, x1, y1);
-
         BufferBuilder vertices = new BufferBuilder(
             VERTEX_BYTES,
             PrimitiveTopology.QUADS,
             DefaultVertexFormat.POSITION_TEX_COLOR
         );
-        addVertex(vertices, tl, 0.0f, 0.0f, quadColor);
-        addVertex(vertices, bl, 0.0f, 1.0f, quadColor);
-        addVertex(vertices, br, 1.0f, 1.0f, quadColor);
-        addVertex(vertices, tr, 1.0f, 0.0f, quadColor);
+        addLocalTexVertex(vertices, center, right, up, x0, y1, 0.0f, 0.0f, quadColor);
+        addLocalTexVertex(vertices, center, right, up, x0, y0, 0.0f, 1.0f, quadColor);
+        addLocalTexVertex(vertices, center, right, up, x1, y0, 1.0f, 1.0f, quadColor);
+        addLocalTexVertex(vertices, center, right, up, x1, y1, 1.0f, 0.0f, quadColor);
 
         try (MeshData mesh = vertices.buildOrThrow()) {
             GpuBufferSlice vertexSlice = uploadVertices(ringSlot, mesh.vertexBuffer(), "spatialweb quad vertices", frameBuffers);
@@ -2737,6 +2719,23 @@ public final class SpatialWorldRenderer {
         addLocalColorVertex(vertices, center, right, up, minX, minY, argbColor);
         addLocalColorVertex(vertices, center, right, up, maxX, minY, argbColor);
         addLocalColorVertex(vertices, center, right, up, maxX, maxY, argbColor);
+    }
+
+    private static void addLocalTexVertex(
+        BufferBuilder vertices,
+        Vec3 center,
+        Vector3f right,
+        Vector3f up,
+        float localX,
+        float localY,
+        float u,
+        float v,
+        int color
+    ) {
+        float wx = (float) center.x + right.x * localX + up.x * localY;
+        float wy = (float) center.y + right.y * localX + up.y * localY;
+        float wz = (float) center.z + right.z * localX + up.z * localY;
+        vertices.addVertex(wx, wy, wz).setUv(u, v).setColor(color);
     }
 
     private static void addLocalColorVertex(

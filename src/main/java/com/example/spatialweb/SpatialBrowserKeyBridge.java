@@ -1909,7 +1909,8 @@ public final class SpatialBrowserKeyBridge {
                             Object mainRes = invokeNoArg(args[1], "isMain");
                             if (mainRes instanceof Boolean b) isMain = b;
                         }
-                        if (isMain || !"ERR_ABORTED".equals(errText)) {
+                        if ((isMain && !("ERR_ABORTED".equals(errText) && "about:blank".equals(failedUrl)))
+                            || !"ERR_ABORTED".equals(errText)) {
                             System.err.println("[SpatialWeb Browser LoadError] url=" + failedUrl + " code=" + args[2] + " text=" + errText);
                         }
                     }

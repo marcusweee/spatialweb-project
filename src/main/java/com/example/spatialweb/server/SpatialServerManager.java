@@ -42,6 +42,7 @@ public class SpatialServerManager {
     private static final Map<UUID, Long> LAST_CALL_VIDEO_RELAY_MS = new ConcurrentHashMap<>();
     private static final Map<UUID, Boolean> PLAYER_CALLING_ENABLED = new ConcurrentHashMap<>();
     private static final Set<UUID> SYNCED_PLAYERS = ConcurrentHashMap.newKeySet();
+    private static final Map<UUID, Long> LAST_SYNC_SENT_MS = new ConcurrentHashMap<>();
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final long CALL_REQUEST_TIMEOUT_MS = 30_000L;
     private static final boolean SERVER_VOICECHAT_LOADED =
@@ -107,6 +108,7 @@ public class SpatialServerManager {
             PLAYER_CALLING_ENABLED.clear();
             SCREENS.clear();
             SYNCED_PLAYERS.clear();
+            LAST_SYNC_SENT_MS.clear();
             activeServer = null;
         });
 
@@ -118,6 +120,7 @@ public class SpatialServerManager {
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
             UUID dcUuid = handler.getPlayer().getUUID();
             SYNCED_PLAYERS.remove(dcUuid);
+            LAST_SYNC_SENT_MS.remove(dcUuid);
             LAST_SVC_MIC_MS.remove(dcUuid);
             boolean hostChanged = false;
             for (ServerSpatialScreen s : SCREENS.values()) {
@@ -387,6 +390,7 @@ public class SpatialServerManager {
             return; // Already synced once this session
         }
         SYNCED_PLAYERS.add(player.getUUID());
+        LAST_SYNC_SENT_MS.put(player.getUUID(), System.currentTimeMillis());
 
         String dim = player.level().dimension().identifier().toString();
         List<SpatialScreenData> list = new ArrayList<>();
@@ -671,6 +675,10 @@ public class SpatialServerManager {
                 }
             }
             case REQUEST_SYNC -> {
+                Long lastMs = LAST_SYNC_SENT_MS.get(player.getUUID());
+                if (lastMs != null && (System.currentTimeMillis() - lastMs) < 2000L) {
+                    return;
+                }
                 syncPlayer(player, server);
             }
             case SYNC_MEDIA -> {

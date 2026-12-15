@@ -1587,34 +1587,67 @@ public class SpatialScreen {
         return clampEven(snapped, min, max);
     }
 
+    private static int computeSafeMinHeight(BrowserResolutionMode tier, int step) {
+        BrowserResolutionMode safeTier = (tier != null && tier != BrowserResolutionMode.CUSTOM) ? tier : BrowserResolutionMode.MEDIUM;
+        if (step <= 0) {
+            return switch (safeTier) {
+                case HIGH -> 720;
+                case MEDIUM -> 640;
+                default -> 480;
+            };
+        }
+        if (step == 1) {
+            return switch (safeTier) {
+                case HIGH -> 720;
+                case MEDIUM -> 624;
+                default -> 432;
+            };
+        }
+        return MIN_BROWSER_HEIGHT;
+    }
+
+    private long computeAspectBoundDimensions(int desiredH, int minH, int maxW, int maxH, boolean snap16) {
+        int h = Math.clamp(desiredH, minH, maxH);
+        float aspect = this.width / Math.max(0.1f, this.height);
+        int rawW = Math.round(h * aspect);
+        int w = snap16 ? snapTo16(rawW, MIN_BROWSER_WIDTH, maxW) : clampEven(rawW, MIN_BROWSER_WIDTH, maxW);
+        if (rawW > maxW) {
+            int scaledH = Math.round(maxW / Math.max(0.1f, aspect));
+            h = snap16 ? snapTo16(scaledH, MIN_BROWSER_HEIGHT, maxH) : clampEven(scaledH, MIN_BROWSER_HEIGHT, maxH);
+        }
+        return (((long) w) << 32) | (h & 0xFFFFFFFFL);
+    }
+
     public int computeSizeAwareBaseHeight(BrowserResolutionMode tier) {
         BrowserResolutionMode safeTier = (tier != null && tier != BrowserResolutionMode.CUSTOM) ? tier : BrowserResolutionMode.MEDIUM;
         double diag = Math.hypot(Math.max(0.35, this.width), Math.max(0.35, this.height));
         double sizeFactor = Math.clamp(Math.pow(diag / DEFAULT_SCREEN_DIAGONAL, 0.55), 0.50, 1.55);
         int scaled = (int) Math.round(safeTier.targetHeight * sizeFactor);
-        return snapTo16(scaled, MIN_BROWSER_HEIGHT, AUTO_MAX_HEIGHT);
+        int minSafeH = computeSafeMinHeight(safeTier, 0);
+        return snapTo16(Math.max(scaled, minSafeH), minSafeH, AUTO_MAX_HEIGHT);
+    }
+
+    private long computeTargetDimensionsPacked() {
+        if (this.browserResMode == BrowserResolutionMode.CUSTOM) {
+            int cw = Math.clamp(this.customBrowserWidth, MIN_BROWSER_WIDTH, MAX_BROWSER_WIDTH);
+            int ch = Math.clamp(this.customBrowserHeight, MIN_BROWSER_HEIGHT, MAX_BROWSER_HEIGHT);
+            return (((long) cw) << 32) | (ch & 0xFFFFFFFFL);
+        }
+        BrowserResolutionMode safeMode = this.browserResMode != null ? this.browserResMode : BrowserResolutionMode.MEDIUM;
+        boolean auto = this.autoResolutionEnabled;
+        int desiredH = auto ? computeSizeAwareBaseHeight(safeMode) : safeMode.targetHeight;
+        int minH = auto ? computeSafeMinHeight(safeMode, 0) : MIN_BROWSER_HEIGHT;
+        int maxW = auto ? AUTO_MAX_WIDTH : MAX_BROWSER_WIDTH;
+        int maxH = auto ? AUTO_MAX_HEIGHT : MAX_BROWSER_HEIGHT;
+        return computeAspectBoundDimensions(desiredH, minH, maxW, maxH, auto);
     }
 
     public int computeTargetBrowserWidth() {
-        if (this.browserResMode == BrowserResolutionMode.CUSTOM) {
-            return Math.clamp(this.customBrowserWidth, MIN_BROWSER_WIDTH, MAX_BROWSER_WIDTH);
-        }
-        BrowserResolutionMode safeMode = this.browserResMode != null ? this.browserResMode : BrowserResolutionMode.MEDIUM;
-        int targetH = this.autoResolutionEnabled ? computeSizeAwareBaseHeight(safeMode) : safeMode.targetHeight;
-        float aspect = this.width / Math.max(0.1f, this.height);
-        return this.autoResolutionEnabled
-            ? snapTo16(Math.round(targetH * aspect), MIN_BROWSER_WIDTH, AUTO_MAX_WIDTH)
-            : clampEven(Math.round(targetH * aspect), MIN_BROWSER_WIDTH, MAX_BROWSER_WIDTH);
+        return (int) (computeTargetDimensionsPacked() >>> 32);
     }
 
     public int computeTargetBrowserHeight() {
-        if (this.browserResMode == BrowserResolutionMode.CUSTOM) {
-            return Math.clamp(this.customBrowserHeight, MIN_BROWSER_HEIGHT, MAX_BROWSER_HEIGHT);
-        }
-        BrowserResolutionMode safeMode = this.browserResMode != null ? this.browserResMode : BrowserResolutionMode.MEDIUM;
-        int targetH = this.autoResolutionEnabled ? computeSizeAwareBaseHeight(safeMode) : safeMode.targetHeight;
-        int maxH = this.autoResolutionEnabled ? AUTO_MAX_HEIGHT : MAX_BROWSER_HEIGHT;
-        return Math.clamp(targetH, MIN_BROWSER_HEIGHT, maxH);
+        return (int) computeTargetDimensionsPacked();
     }
 
     public int getAutoTierHeight(BrowserResolutionMode tier, int step) {
@@ -1622,10 +1655,11 @@ public class SpatialScreen {
         int clampedStep = Math.clamp(step, 0, 2);
         double distFactor = switch (clampedStep) {
             case 0 -> 1.0;
-            case 1 -> 0.75;
-            default -> 0.55;
+            case 1 -> 0.85;
+            default -> 0.60;
         };
-        return snapTo16((int) Math.round(baseH * distFactor), MIN_BROWSER_HEIGHT, AUTO_MAX_HEIGHT);
+        int minSafeH = computeSafeMinHeight(tier, clampedStep);
+        return snapTo16(Math.max(minSafeH, (int) Math.round(baseH * distFactor)), minSafeH, AUTO_MAX_HEIGHT);
     }
 
     public void setBrowserResolutionPreset(BrowserResolutionMode mode) {
@@ -1795,13 +1829,17 @@ public class SpatialScreen {
         } else {
             tier = 2;
         }
-        if (emaFrameMs > 34.0 || activeScreenCount >= 6) {
+        if (emaFrameMs > 34.0) {
+            tier = Math.min(2, tier + 1);
+        } else if (!isHovered && !isFocused && activeScreenCount >= 8) {
             tier = Math.min(2, tier + 1);
         }
 
-        int targetH = getAutoTierHeight(this.browserResMode, tier);
-        float aspect = this.width / Math.max(0.1f, this.height);
-        int targetW = snapTo16(Math.round(targetH * aspect), MIN_BROWSER_WIDTH, AUTO_MAX_WIDTH);
+        int desiredH = getAutoTierHeight(this.browserResMode, tier);
+        int minSafeH = computeSafeMinHeight(this.browserResMode, tier);
+        long packed = computeAspectBoundDimensions(desiredH, minSafeH, AUTO_MAX_WIDTH, AUTO_MAX_HEIGHT, true);
+        int targetW = (int) (packed >>> 32);
+        int targetH = (int) packed;
         boolean upscaling = (targetW > this.lastBrowserWidth || targetH > this.lastBrowserHeight);
         long minCooldownMs = upscaling ? 200L : 900L;
         if ((targetW != this.lastBrowserWidth || targetH != this.lastBrowserHeight)
@@ -1865,10 +1903,10 @@ public class SpatialScreen {
         resizeGrabOffset = null;
         moveGrabOffset = null;
         if (wasResizing) {
-            this.currentAutoTier = -1;
-            this.lastAutoResizeMs = 0L;
             this.lastAdaptiveCheckMs = 0L;
             syncBrowserSizeThrottled(true);
+            this.currentAutoTier = 0;
+            this.lastAutoResizeMs = System.currentTimeMillis();
         }
         this.lastFollowTargetPos = null;
         this.lastFollowEyePos = null;

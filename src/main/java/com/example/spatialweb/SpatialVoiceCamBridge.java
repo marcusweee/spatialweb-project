@@ -18,11 +18,15 @@ import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
 import javax.imageio.ImageWriteParam;
 import javax.imageio.ImageWriter;
-import javax.imageio.stream.MemoryCacheImageOutputStream;
+import javax.imageio.plugins.jpeg.JPEGImageWriteParam;
+import javax.imageio.stream.ImageOutputStreamImpl;
 import java.awt.image.BufferedImage;
-import java.awt.image.DataBufferInt;
-import java.io.ByteArrayOutputStream;
+import java.awt.image.DataBufferByte;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Iterator;
 import java.util.Map;
@@ -52,6 +56,9 @@ public final class SpatialVoiceCamBridge {
     public static volatile int captureTargetWidth = 0;
     public static volatile int captureTargetHeight = 0;
 
+    private static final VarHandle INT_LE_HANDLE =
+        MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
+
     private static TextureTarget camRenderTarget = null;
 
     private record DownsamplePlan(
@@ -69,7 +76,7 @@ public final class SpatialVoiceCamBridge {
 
     private static volatile DownsamplePlan cachedPlan = null;
 
-    private static final int READBACK_POOL_SIZE = 2;
+    private static final int READBACK_POOL_SIZE = 4;
     private static final ReadbackSlot[] READBACK_POOL = new ReadbackSlot[READBACK_POOL_SIZE];
     static {
         for (int i = 0; i < READBACK_POOL_SIZE; i++) {
@@ -167,17 +174,94 @@ public final class SpatialVoiceCamBridge {
         volatile int lastNetOutW = -1;
         volatile float adaptiveMeetQuality = -1.0f;
         volatile int lastMeetOutW = -1;
+        volatile long meetEncStartNs = 0L;
+        volatile double emaMeetEncMs = 0.0;
+        volatile int lastMeetCapResW = -1;
         final AtomicInteger pendingJobs = new AtomicInteger(0);
         final AtomicBoolean netEncoding = new AtomicBoolean(false);
         final AtomicBoolean meetEncoding = new AtomicBoolean(false);
     }
 
+    private static final class ReusableByteArrayImageOutputStream extends ImageOutputStreamImpl {
+        private byte[] buf = new byte[131072];
+        private int count = 0;
+
+        void clear() {
+            this.count = 0;
+            this.streamPos = 0L;
+            this.bitOffset = 0;
+            this.flushedPos = 0L;
+        }
+
+        private void ensureCapacity(int minCapacity) {
+            if (minCapacity > this.buf.length) {
+                this.buf = Arrays.copyOf(this.buf, Math.max(minCapacity, this.buf.length * 2));
+            }
+        }
+
+        @Override
+        public void write(int b) throws java.io.IOException {
+            flushBits();
+            int pos = (int) this.streamPos;
+            ensureCapacity(pos + 1);
+            this.buf[pos] = (byte) b;
+            this.streamPos = pos + 1;
+            if (this.streamPos > this.count) {
+                this.count = (int) this.streamPos;
+            }
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws java.io.IOException {
+            flushBits();
+            if (len <= 0) return;
+            int pos = (int) this.streamPos;
+            ensureCapacity(pos + len);
+            System.arraycopy(b, off, this.buf, pos, len);
+            this.streamPos = pos + len;
+            if (this.streamPos > this.count) {
+                this.count = (int) this.streamPos;
+            }
+        }
+
+        @Override
+        public int read() throws java.io.IOException {
+            checkClosed();
+            this.bitOffset = 0;
+            int pos = (int) this.streamPos;
+            if (pos >= this.count) return -1;
+            this.streamPos = pos + 1;
+            return this.buf[pos] & 0xFF;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws java.io.IOException {
+            checkClosed();
+            this.bitOffset = 0;
+            int pos = (int) this.streamPos;
+            if (pos >= this.count) return -1;
+            int n = Math.min(len, this.count - pos);
+            System.arraycopy(this.buf, pos, b, off, n);
+            this.streamPos = pos + n;
+            return n;
+        }
+
+        @Override
+        public long length() {
+            return this.count;
+        }
+
+        byte[] toByteArray() {
+            return Arrays.copyOf(this.buf, this.count);
+        }
+    }
+
     private static final class JpegEncoderState {
         BufferedImage img;
-        int[] imgPixels;
+        byte[] imgBytes;
         int imgW;
         int imgH;
-        final ByteArrayOutputStream baos = new ByteArrayOutputStream(98304);
+        final ReusableByteArrayImageOutputStream ios = new ReusableByteArrayImageOutputStream();
         ImageWriter writer;
         ImageWriteParam param;
         float lastQuality = -1.0f;
@@ -382,6 +466,21 @@ public final class SpatialVoiceCamBridge {
             long intervalNs = Math.max(10_000_000L, (1_000_000_000L / Math.max(1, effectiveFps)) - 2_500_000L);
             if (state.lastCaptureNs != 0L && (nowNs - state.lastCaptureNs) < intervalNs) continue;
 
+            if (state.lastMeetCapResW != camRes.width) {
+                state.lastMeetCapResW = camRes.width;
+                state.emaMeetEncMs = 0.0;
+            }
+            if (wantMeetCam && !wantCallCam && state.meetEncoding.get()) {
+                double encMs = state.emaMeetEncMs;
+                if (encMs > 14.0) {
+                    double leadMs = Math.clamp(emaCamRenderMs + 2.5, 5.0, 11.0);
+                    long waitUntilNs = (long) (Math.max(0.0, encMs - leadMs) * 1_000_000.0);
+                    if ((nowNs - state.meetEncStartNs) < waitUntilNs) {
+                        continue;
+                    }
+                }
+            }
+
             boolean hasNearbyPlayer = s.camAlwaysOn || wantCallCam;
             Vector3f n = s.getNormal();
             if (!hasNearbyPlayer) {
@@ -410,7 +509,9 @@ public final class SpatialVoiceCamBridge {
                 continue;
             }
 
-            if (state.pendingJobs.get() >= 2) continue;
+            if (state.pendingJobs.get() >= 2) {
+                continue;
+            }
 
             ReadbackSlot slot = acquireFreeSlot();
             if (slot == null) {
@@ -528,54 +629,15 @@ public final class SpatialVoiceCamBridge {
                     try {
                         CAM_WORKERS.execute(() -> {
                             try {
-                                int[] abgr = downsampleBytesBilinear(rawData, srcW, srcH, slot.ensureAbgrBuf(outW * outH), outW, outH);
-                                if (abgr != null && !s.isClosing && !s.isFullyClosed()) {
-                                    boolean activeCall = sendCall && SpatialCallManager.isScreenInCall(s.getId());
-                                    if (activeCall) {
-                                        SpatialCallManager.onLocalCallCameraAbgr(s.getId(), abgr, outW, outH);
-                                    }
-                                    boolean wantNetCall = activeCall && SpatialCallManager.hasRemotePlayers();
-                                    if (wantNetCall) {
-                                        long netMaxFps = outW >= 1280 ? 20L : (outW >= 960 ? 25L : 30L);
-                                        long netIntervalNs = Math.max(10_000_000L, (1_000_000_000L / Math.min(capturedEffectiveFps, netMaxFps)) - 2_000_000L);
-                                        if ((state.lastNetSendNs == 0L || (frameNowNs - state.lastNetSendNs) >= netIntervalNs)
-                                            && state.netEncoding.compareAndSet(false, true)) {
+                                boolean activeCall = sendCall && SpatialCallManager.isScreenInCall(s.getId());
+                                boolean activeMeet = sendMeet && s.voiceCamEnabled && s.browser != null;
+                                if (!s.isClosing && !s.isFullyClosed() && !activeCall && activeMeet && srcW == outW && srcH == outH) {
+                                    long meetIntervalNs = Math.max(10_000_000L, (1_000_000_000L / Math.max(1, capturedEffectiveFps)) - 2_000_000L);
+                                    if (state.lastMeetSendNs == 0L || (frameNowNs - state.lastMeetSendNs) >= meetIntervalNs) {
+                                        if (state.meetEncoding.compareAndSet(false, true)) {
                                             try {
-                                                state.lastNetSendNs = frameNowNs;
-                                                if (state.lastNetOutW != outW || state.adaptiveCallQuality <= 0.0f) {
-                                                    state.lastNetOutW = outW;
-                                                    state.adaptiveCallQuality = outW <= 640 ? 0.62f : (outW <= 960 ? 0.54f : 0.48f);
-                                                }
-                                                int targetMaxBytes = (outW <= 640 ? 30 : (outW <= 960 ? 48 : 74)) * 1024;
-                                                float maxQ = outW <= 640 ? 0.72f : (outW <= 960 ? 0.62f : 0.56f);
-                                                float q = state.adaptiveCallQuality;
-                                                byte[] callJpeg = encodeAbgrJpegBytes(abgr, outW, outH, q);
-                                                if (callJpeg != null) {
-                                                    if (callJpeg.length > (int) (targetMaxBytes * 1.15)) {
-                                                        state.adaptiveCallQuality = Math.max(0.24f, q - 0.06f);
-                                                    } else if (callJpeg.length < (int) (targetMaxBytes * 0.72)) {
-                                                        state.adaptiveCallQuality = Math.min(maxQ, q + 0.025f);
-                                                    }
-                                                    if (callJpeg.length > 160 * 1024) {
-                                                        byte[] smaller = encodeAbgrJpegBytes(abgr, outW, outH, 0.26f);
-                                                        if (smaller != null) {
-                                                            callJpeg = smaller;
-                                                        }
-                                                    }
-                                                }
-                                                if (callJpeg != null && !s.isClosing && !s.isFullyClosed() && SpatialCallManager.isScreenInCall(s.getId())) {
-                                                    SpatialCallManager.onLocalCallCameraFrame(s.getId(), callJpeg);
-                                                }
-                                            } finally {
-                                                state.netEncoding.set(false);
-                                            }
-                                        }
-                                    }
-                                    if (sendMeet && s.voiceCamEnabled && s.browser != null) {
-                                        long meetIntervalNs = Math.max(10_000_000L, (1_000_000_000L / Math.max(1, capturedEffectiveFps)) - 2_000_000L);
-                                        if ((state.lastMeetSendNs == 0L || (frameNowNs - state.lastMeetSendNs) >= meetIntervalNs)
-                                            && state.meetEncoding.compareAndSet(false, true)) {
-                                            try {
+                                                long encStartNs = System.nanoTime();
+                                                state.meetEncStartNs = encStartNs;
                                                 state.lastMeetSendNs = frameNowNs;
                                                 if (state.lastMeetOutW != outW || state.adaptiveMeetQuality <= 0.0f) {
                                                     state.lastMeetOutW = outW;
@@ -584,7 +646,7 @@ public final class SpatialVoiceCamBridge {
                                                 int targetMaxBytes = (outW <= 640 ? 42 : (outW <= 1280 ? 78 : 115)) * 1024;
                                                 float maxQ = outW <= 640 ? 0.78f : (outW <= 1280 ? 0.70f : 0.62f);
                                                 float q = state.adaptiveMeetQuality;
-                                                byte[] meetJpeg = encodeAbgrJpegBytes(abgr, outW, outH, q);
+                                                byte[] meetJpeg = encodeRawRgba1to1JpegBytes(rawData, outW, outH, q);
                                                 if (meetJpeg != null) {
                                                     if (meetJpeg.length > (int) (targetMaxBytes * 1.15)) {
                                                         state.adaptiveMeetQuality = Math.max(0.34f, q - 0.06f);
@@ -592,12 +654,98 @@ public final class SpatialVoiceCamBridge {
                                                         state.adaptiveMeetQuality = Math.min(maxQ, q + 0.025f);
                                                     }
                                                 }
+                                                long encNs = System.nanoTime() - encStartNs;
+                                                double encMs = Math.clamp(encNs * 1e-6, 1.0, 250.0);
+                                                state.emaMeetEncMs = (state.emaMeetEncMs <= 0.0) ? encMs : (state.emaMeetEncMs * 0.80 + encMs * 0.20);
                                                 if (meetJpeg != null && !s.isClosing && !s.isFullyClosed() && s.voiceCamEnabled && s.browser != null) {
                                                     String b64 = Base64.getEncoder().encodeToString(meetJpeg);
                                                     SpatialBrowserKeyBridge.pushCamFrameBase64(s.browser, b64);
                                                 }
                                             } finally {
                                                 state.meetEncoding.set(false);
+                                            }
+                                        }
+                                    }
+                                    return;
+                                }
+
+                                int[] abgr = downsampleBytesBilinear(rawData, srcW, srcH, slot.ensureAbgrBuf(outW * outH), outW, outH);
+                                if (abgr != null && !s.isClosing && !s.isFullyClosed()) {
+                                    activeCall = sendCall && SpatialCallManager.isScreenInCall(s.getId());
+                                    if (activeCall) {
+                                        SpatialCallManager.onLocalCallCameraAbgr(s.getId(), abgr, outW, outH);
+                                    }
+                                    boolean wantNetCall = activeCall && SpatialCallManager.hasRemotePlayers();
+                                    if (wantNetCall) {
+                                        long netMaxFps = outW >= 1280 ? 20L : (outW >= 960 ? 25L : 30L);
+                                        long netIntervalNs = Math.max(10_000_000L, (1_000_000_000L / Math.min(capturedEffectiveFps, netMaxFps)) - 2_000_000L);
+                                        if (state.lastNetSendNs == 0L || (frameNowNs - state.lastNetSendNs) >= netIntervalNs) {
+                                            if (state.netEncoding.compareAndSet(false, true)) {
+                                                try {
+                                                    state.lastNetSendNs = frameNowNs;
+                                                    if (state.lastNetOutW != outW || state.adaptiveCallQuality <= 0.0f) {
+                                                        state.lastNetOutW = outW;
+                                                        state.adaptiveCallQuality = outW <= 640 ? 0.62f : (outW <= 960 ? 0.54f : 0.48f);
+                                                    }
+                                                    int targetMaxBytes = (outW <= 640 ? 30 : (outW <= 960 ? 48 : 74)) * 1024;
+                                                    float maxQ = outW <= 640 ? 0.72f : (outW <= 960 ? 0.62f : 0.56f);
+                                                    float q = state.adaptiveCallQuality;
+                                                    byte[] callJpeg = encodeAbgrJpegBytes(abgr, outW, outH, q);
+                                                    if (callJpeg != null) {
+                                                        if (callJpeg.length > (int) (targetMaxBytes * 1.15)) {
+                                                            state.adaptiveCallQuality = Math.max(0.24f, q - 0.06f);
+                                                        } else if (callJpeg.length < (int) (targetMaxBytes * 0.72)) {
+                                                            state.adaptiveCallQuality = Math.min(maxQ, q + 0.025f);
+                                                        }
+                                                        if (callJpeg.length > 160 * 1024) {
+                                                            byte[] smaller = encodeAbgrJpegBytes(abgr, outW, outH, 0.26f);
+                                                            if (smaller != null) {
+                                                                callJpeg = smaller;
+                                                            }
+                                                        }
+                                                    }
+                                                    if (callJpeg != null && !s.isClosing && !s.isFullyClosed() && SpatialCallManager.isScreenInCall(s.getId())) {
+                                                        SpatialCallManager.onLocalCallCameraFrame(s.getId(), callJpeg);
+                                                    }
+                                                } finally {
+                                                    state.netEncoding.set(false);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (sendMeet && s.voiceCamEnabled && s.browser != null) {
+                                        long meetIntervalNs = Math.max(10_000_000L, (1_000_000_000L / Math.max(1, capturedEffectiveFps)) - 2_000_000L);
+                                        if (state.lastMeetSendNs == 0L || (frameNowNs - state.lastMeetSendNs) >= meetIntervalNs) {
+                                            if (state.meetEncoding.compareAndSet(false, true)) {
+                                                try {
+                                                    long encStartNs = System.nanoTime();
+                                                    state.meetEncStartNs = encStartNs;
+                                                    state.lastMeetSendNs = frameNowNs;
+                                                    if (state.lastMeetOutW != outW || state.adaptiveMeetQuality <= 0.0f) {
+                                                        state.lastMeetOutW = outW;
+                                                        state.adaptiveMeetQuality = outW <= 640 ? 0.72f : (outW <= 1280 ? 0.62f : 0.52f);
+                                                    }
+                                                    int targetMaxBytes = (outW <= 640 ? 42 : (outW <= 1280 ? 78 : 115)) * 1024;
+                                                    float maxQ = outW <= 640 ? 0.78f : (outW <= 1280 ? 0.70f : 0.62f);
+                                                    float q = state.adaptiveMeetQuality;
+                                                    byte[] meetJpeg = encodeAbgrJpegBytes(abgr, outW, outH, q);
+                                                    if (meetJpeg != null) {
+                                                        if (meetJpeg.length > (int) (targetMaxBytes * 1.15)) {
+                                                            state.adaptiveMeetQuality = Math.max(0.34f, q - 0.06f);
+                                                        } else if (meetJpeg.length < (int) (targetMaxBytes * 0.72)) {
+                                                            state.adaptiveMeetQuality = Math.min(maxQ, q + 0.025f);
+                                                        }
+                                                    }
+                                                    long encNs = System.nanoTime() - encStartNs;
+                                                    double encMs = Math.clamp(encNs * 1e-6, 1.0, 250.0);
+                                                    state.emaMeetEncMs = (state.emaMeetEncMs <= 0.0) ? encMs : (state.emaMeetEncMs * 0.80 + encMs * 0.20);
+                                                    if (meetJpeg != null && !s.isClosing && !s.isFullyClosed() && s.voiceCamEnabled && s.browser != null) {
+                                                        String b64 = Base64.getEncoder().encodeToString(meetJpeg);
+                                                        SpatialBrowserKeyBridge.pushCamFrameBase64(s.browser, b64);
+                                                    }
+                                                } finally {
+                                                    state.meetEncoding.set(false);
+                                                }
                                             }
                                         }
                                     }
@@ -625,7 +773,8 @@ public final class SpatialVoiceCamBridge {
                 try {
                     mc.gameRenderer.mainCamera().update(dt);
                 } catch (Throwable ignored) {}
-                double camMs = Math.clamp((System.nanoTime() - camStartNs) * 1e-6, 0.2, 60.0);
+                long totalCamNs = System.nanoTime() - camStartNs;
+                double camMs = Math.clamp(totalCamNs * 1e-6, 0.2, 60.0);
                 emaCamRenderMs = emaCamRenderMs * 0.85 + camMs * 0.15;
             }
             break; // Max 1 offscreen camera render per client frame
@@ -678,15 +827,10 @@ public final class SpatialVoiceCamBridge {
         final int rowStride = srcW * 4;
         if (srcW == outW && srcH == outH) {
             for (int y = 0; y < outH; y++) {
-                int glY = srcH - 1 - y;
-                int rowBase = glY * rowStride;
+                int rowBase = (srcH - 1 - y) * rowStride;
                 int outRow = y * outW;
                 for (int x = 0; x < outW; x++) {
-                    int idx = rowBase + x * 4;
-                    int r = rawBytes[idx] & 0xFF;
-                    int g = rawBytes[idx + 1] & 0xFF;
-                    int b = rawBytes[idx + 2] & 0xFF;
-                    out[outRow + x] = 0xFF000000 | (b << 16) | (g << 8) | r;
+                    out[outRow + x] = ((int) INT_LE_HANDLE.get(rawBytes, rowBase + (x << 2))) | 0xFF000000;
                 }
             }
             return out;
@@ -774,23 +918,19 @@ public final class SpatialVoiceCamBridge {
         return out;
     }
 
-    private static byte[] encodeAbgrJpegBytes(int[] abgrPixels, int outW, int outH, float quality) {
-        JpegEncoderState enc = JPEG_ENCODER_STATE.get();
-        try {
-            if (enc.img == null || enc.imgW != outW || enc.imgH != outH) {
-                enc.img = new BufferedImage(outW, outH, BufferedImage.TYPE_INT_RGB);
-                enc.imgPixels = ((DataBufferInt) enc.img.getRaster().getDataBuffer()).getData();
-                enc.imgW = outW;
-                enc.imgH = outH;
-            }
-            int len = Math.min(abgrPixels.length, enc.imgPixels.length);
-            int[] dst = enc.imgPixels;
-            for (int i = 0; i < len; i++) {
-                int p = abgrPixels[i];
-                dst[i] = ((p & 0xFF) << 16) | (p & 0xFF00) | ((p >>> 16) & 0xFF);
-            }
-            enc.baos.reset();
+    private static byte[] ensureEncoderImageBytes(JpegEncoderState enc, int outW, int outH) {
+        if (enc.img == null || enc.imgW != outW || enc.imgH != outH) {
+            enc.img = new BufferedImage(outW, outH, BufferedImage.TYPE_3BYTE_BGR);
+            enc.imgBytes = ((DataBufferByte) enc.img.getRaster().getDataBuffer()).getData();
+            enc.imgW = outW;
+            enc.imgH = outH;
+        }
+        return enc.imgBytes;
+    }
 
+    private static byte[] writePreparedJpeg(JpegEncoderState enc, float quality) {
+        try {
+            enc.ios.clear();
             if (!enc.writerChecked) {
                 enc.writerChecked = true;
                 Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpeg");
@@ -802,6 +942,9 @@ public final class SpatialVoiceCamBridge {
                         enc.param.setCompressionQuality(quality);
                         enc.lastQuality = quality;
                     }
+                    if (enc.param instanceof JPEGImageWriteParam jpegParam) {
+                        jpegParam.setOptimizeHuffmanTables(false);
+                    }
                 }
             } else if (enc.param != null && enc.param.canWriteCompressed() && Math.abs(enc.lastQuality - quality) > 0.01f) {
                 enc.param.setCompressionQuality(quality);
@@ -809,19 +952,18 @@ public final class SpatialVoiceCamBridge {
             }
 
             if (enc.writer != null) {
-                try (MemoryCacheImageOutputStream mcios = new MemoryCacheImageOutputStream(enc.baos)) {
-                    enc.writer.setOutput(mcios);
+                try {
+                    enc.writer.setOutput(enc.ios);
                     enc.writer.write(null, new IIOImage(enc.img, null, null), enc.param);
-                    mcios.flush();
                 } finally {
                     try {
                         enc.writer.setOutput(null);
                     } catch (Throwable ignored) {}
                 }
             } else {
-                ImageIO.write(enc.img, "jpg", enc.baos);
+                ImageIO.write(enc.img, "jpg", enc.ios);
             }
-            return enc.baos.toByteArray();
+            return enc.ios.toByteArray();
         } catch (Throwable ignored) {
             if (enc.writer != null) {
                 try {
@@ -830,6 +972,49 @@ public final class SpatialVoiceCamBridge {
                 enc.writer = null;
                 enc.writerChecked = false;
             }
+            return null;
+        }
+    }
+
+    private static byte[] encodeRawRgba1to1JpegBytes(byte[] rawBytes, int outW, int outH, float quality) {
+        if (rawBytes == null || outW <= 0 || outH <= 0 || rawBytes.length < outW * outH * 4) return null;
+        JpegEncoderState enc = JPEG_ENCODER_STATE.get();
+        try {
+            byte[] dst = ensureEncoderImageBytes(enc, outW, outH);
+            final int srcRowStride = outW * 4;
+            final int dstRowStride = outW * 3;
+            for (int y = 0; y < outH; y++) {
+                int srcOff = (outH - 1 - y) * srcRowStride;
+                int dstOff = y * dstRowStride;
+                int dstEnd = dstOff + dstRowStride;
+                while (dstOff < dstEnd) {
+                    dst[dstOff] = rawBytes[srcOff + 2];     // B
+                    dst[dstOff + 1] = rawBytes[srcOff + 1]; // G
+                    dst[dstOff + 2] = rawBytes[srcOff];     // R
+                    srcOff += 4;
+                    dstOff += 3;
+                }
+            }
+            return writePreparedJpeg(enc, quality);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static byte[] encodeAbgrJpegBytes(int[] abgrPixels, int outW, int outH, float quality) {
+        JpegEncoderState enc = JPEG_ENCODER_STATE.get();
+        try {
+            byte[] dst = ensureEncoderImageBytes(enc, outW, outH);
+            int pixelCount = Math.min(abgrPixels.length, outW * outH);
+            int dstMax = dst.length;
+            for (int i = 0, j = 0; i < pixelCount && j + 2 < dstMax; i++, j += 3) {
+                int p = abgrPixels[i];
+                dst[j] = (byte) ((p >>> 16) & 0xFF);
+                dst[j + 1] = (byte) ((p >>> 8) & 0xFF);
+                dst[j + 2] = (byte) (p & 0xFF);
+            }
+            return writePreparedJpeg(enc, quality);
+        } catch (Throwable ignored) {
             return null;
         }
     }

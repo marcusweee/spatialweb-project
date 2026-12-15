@@ -70,6 +70,8 @@ public abstract class MCEFBrowserImplMixin extends CustomCefBrowserOsr {
     private boolean spatialweb$uploadQueued = false;
     @Unique
     private boolean spatialweb$closed = false;
+    @Unique
+    private final Runnable spatialweb$flushTask = this::spatialweb$flushPendingPaint;
 
     @Shadow(remap = false)
     private static int toAwtInputModifiers(int mods) {
@@ -231,7 +233,26 @@ public abstract class MCEFBrowserImplMixin extends CustomCefBrowserOsr {
             long srcAddr = MemoryUtil.memAddress(buffer);
             long dstAddr = MemoryUtil.memAddress(dst);
             if (full) {
-                for (long byteOff = 0L, i = 0; i < pixelCount; i++, byteOff += 4L) {
+                long byteOff = 0L;
+                long limit8 = ((long) pixelCount & ~7L) * 4L;
+                while (byteOff < limit8) {
+                    long p01 = MemoryUtil.memGetLong(srcAddr + byteOff);
+                    long p23 = MemoryUtil.memGetLong(srcAddr + byteOff + 8L);
+                    long p45 = MemoryUtil.memGetLong(srcAddr + byteOff + 16L);
+                    long p67 = MemoryUtil.memGetLong(srcAddr + byteOff + 24L);
+                    MemoryUtil.memPutLong(dstAddr + byteOff, (p01 & 0xFF00FF00FF00FF00L) | ((p01 >>> 16) & 0x000000FF000000FFL) | ((p01 & 0x000000FF000000FFL) << 16));
+                    MemoryUtil.memPutLong(dstAddr + byteOff + 8L, (p23 & 0xFF00FF00FF00FF00L) | ((p23 >>> 16) & 0x000000FF000000FFL) | ((p23 & 0x000000FF000000FFL) << 16));
+                    MemoryUtil.memPutLong(dstAddr + byteOff + 16L, (p45 & 0xFF00FF00FF00FF00L) | ((p45 >>> 16) & 0x000000FF000000FFL) | ((p45 & 0x000000FF000000FFL) << 16));
+                    MemoryUtil.memPutLong(dstAddr + byteOff + 24L, (p67 & 0xFF00FF00FF00FF00L) | ((p67 >>> 16) & 0x000000FF000000FFL) | ((p67 & 0x000000FF000000FFL) << 16));
+                    byteOff += 32L;
+                }
+                long limit2 = ((long) pixelCount & ~1L) * 4L;
+                while (byteOff < limit2) {
+                    long p = MemoryUtil.memGetLong(srcAddr + byteOff);
+                    MemoryUtil.memPutLong(dstAddr + byteOff, (p & 0xFF00FF00FF00FF00L) | ((p >>> 16) & 0x000000FF000000FFL) | ((p & 0x000000FF000000FFL) << 16));
+                    byteOff += 8L;
+                }
+                if ((pixelCount & 1) != 0) {
                     int bgra = MemoryUtil.memGetInt(srcAddr + byteOff);
                     MemoryUtil.memPutInt(
                         dstAddr + byteOff,
@@ -239,11 +260,18 @@ public abstract class MCEFBrowserImplMixin extends CustomCefBrowserOsr {
                     );
                 }
             } else {
+                int pairEnd = copyW & ~1;
                 for (int row = 0; row < copyH; row++) {
                     long srcRowOff = ((long) (copyY + row) * width + copyX) * 4L;
                     long dstRowOff = ((long) row * copyW) * 4L;
-                    for (int col = 0; col < copyW; col++) {
-                        long cOff = (long) col * 4L;
+                    long cOff = 0L;
+                    long pairBytes = (long) pairEnd * 4L;
+                    while (cOff < pairBytes) {
+                        long p = MemoryUtil.memGetLong(srcAddr + srcRowOff + cOff);
+                        MemoryUtil.memPutLong(dstAddr + dstRowOff + cOff, (p & 0xFF00FF00FF00FF00L) | ((p >>> 16) & 0x000000FF000000FFL) | ((p & 0x000000FF000000FFL) << 16));
+                        cOff += 8L;
+                    }
+                    if ((copyW & 1) != 0) {
                         int bgra = MemoryUtil.memGetInt(srcAddr + srcRowOff + cOff);
                         MemoryUtil.memPutInt(
                             dstAddr + dstRowOff + cOff,
@@ -300,7 +328,7 @@ public abstract class MCEFBrowserImplMixin extends CustomCefBrowserOsr {
                 Minecraft mc = Minecraft.getInstance();
                 if (mc != null) {
                     this.spatialweb$uploadQueued = true;
-                    mc.execute(this::spatialweb$flushPendingPaint);
+                    mc.execute(this.spatialweb$flushTask);
                 }
             }
         }

@@ -19,6 +19,8 @@ public class SpatialClientNetworking {
     private static volatile boolean serverAvailable = false;
     private static volatile boolean clientOp = false;
     private static long lastThrottledSendMs = 0L;
+    private static long lastSyncRequestMs = 0L;
+    private static long lastSyncReceivedMs = 0L;
 
     public static void initClient() {
         ClientPlayNetworking.registerGlobalReceiver(SpatialS2CPayload.TYPE, (payload, context) -> {
@@ -81,6 +83,8 @@ public class SpatialClientNetworking {
     public static void resetClientState() {
         serverAvailable = false;
         clientOp = false;
+        lastSyncRequestMs = 0L;
+        lastSyncReceivedMs = 0L;
         SpatialCallManager.cleanupAll();
     }
 
@@ -88,6 +92,7 @@ public class SpatialClientNetworking {
         serverAvailable = true;
         switch (payload.action()) {
             case SYNC_ALL -> {
+                lastSyncReceivedMs = System.currentTimeMillis();
                 clientOp = payload.isOp();
                 SpatialManager.syncAllFromServer(payload.allScreens());
                 System.out.println("[SpatialWeb Client] Received SYNC_ALL with " + (payload.allScreens() != null ? payload.allScreens().size() : 0) + " screens (isOp=" + clientOp + ")");
@@ -355,6 +360,11 @@ public class SpatialClientNetworking {
         if (!ClientPlayNetworking.canSend(SpatialC2SPayload.TYPE)) {
             return;
         }
+        long now = System.currentTimeMillis();
+        if (now - lastSyncRequestMs < 1000L || (lastSyncReceivedMs != 0L && (now - lastSyncReceivedMs) < 2000L)) {
+            return;
+        }
+        lastSyncRequestMs = now;
         serverAvailable = true;
         SpatialC2SPayload payload = new SpatialC2SPayload(
             SpatialC2SPayload.Action.REQUEST_SYNC,
