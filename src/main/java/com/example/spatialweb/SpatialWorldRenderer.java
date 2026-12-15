@@ -12,18 +12,22 @@ import com.mojang.renderpearl.api.pipeline.BlendFunction;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.renderpearl.api.textures.FilterMode;
-import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
+import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderPassRenderContext;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.renderer.pipeline.RenderPipelines;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import net.minecraft.resources.Identifier;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
+import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
@@ -31,8 +35,25 @@ import java.util.Optional;
 import java.util.OptionalDouble;
 
 public final class SpatialWorldRenderer {
+    private static final RenderPipeline.Snippet WORLD_TEXTURED_SNIPPET = RenderPipeline.builder()
+        .withBindGroupLayout(net.minecraft.client.renderer.BindGroupLayouts.PROJECTION)
+        .withBindGroupLayout(net.minecraft.client.renderer.BindGroupLayouts.DYNAMIC_TRANSFORMS)
+        .withBindGroupLayout(net.minecraft.client.renderer.BindGroupLayouts.SAMPLER0)
+        .withVertexShader("core/position_tex_color")
+        .withFragmentShader("core/position_tex_color")
+        .withVertexBinding(0, DefaultVertexFormat.POSITION_TEX_COLOR)
+        .buildSnippet();
+
+    private static final RenderPipeline.Snippet WORLD_COLOR_SNIPPET = RenderPipeline.builder()
+        .withBindGroupLayout(net.minecraft.client.renderer.BindGroupLayouts.PROJECTION)
+        .withBindGroupLayout(net.minecraft.client.renderer.BindGroupLayouts.DYNAMIC_TRANSFORMS)
+        .withVertexShader("core/gui")
+        .withFragmentShader("core/gui")
+        .withVertexBinding(0, DefaultVertexFormat.POSITION_COLOR)
+        .buildSnippet();
+
     private static final RenderPipeline TEXTURED_TESTED = RenderPipeline.builder(
-            RenderPipelines.GUI_TEXTURED_SNIPPET
+            WORLD_TEXTURED_SNIPPET
         )
         .withLocation(Identifier.fromNamespaceAndPath("spatialweb", "world_screen"))
         .withColorTargetState(new com.mojang.renderpearl.api.pipeline.ColorTargetState(
@@ -44,19 +65,19 @@ public final class SpatialWorldRenderer {
         .build();
 
     private static final RenderPipeline BACKING_TESTED = RenderPipeline.builder(
-            RenderPipelines.GUI_SNIPPET
+            WORLD_COLOR_SNIPPET
         )
         .withLocation(Identifier.fromNamespaceAndPath("spatialweb", "world_screen_backing"))
         .withColorTargetState(new com.mojang.renderpearl.api.pipeline.ColorTargetState(
             BlendFunction.TRANSLUCENT
         ))
-        .withDepthStencilState(new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL, true))
+        .withDepthStencilState(new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL, false))
         .withCull(false)
         .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
         .build();
 
     private static final RenderPipeline COLOR_TESTED = RenderPipeline.builder(
-            RenderPipelines.GUI_SNIPPET
+            WORLD_COLOR_SNIPPET
         )
         .withLocation(Identifier.fromNamespaceAndPath("spatialweb", "world_screen_chrome"))
         .withColorTargetState(new com.mojang.renderpearl.api.pipeline.ColorTargetState(
@@ -67,205 +88,940 @@ public final class SpatialWorldRenderer {
         .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
         .build();
 
+    private static final RenderPipeline TEXTURED_SHADER = RenderPipeline.builder(
+            WORLD_TEXTURED_SNIPPET
+        )
+        .withLocation(Identifier.fromNamespaceAndPath("spatialweb", "world_screen_shader"))
+        .withColorTargetState(new com.mojang.renderpearl.api.pipeline.ColorTargetState(
+            BlendFunction.TRANSLUCENT
+        ))
+        .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS, false))
+        .withCull(false)
+        .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
+        .build();
+
+    private static final RenderPipeline BACKING_SHADER = RenderPipeline.builder(
+            WORLD_COLOR_SNIPPET
+        )
+        .withLocation(Identifier.fromNamespaceAndPath("spatialweb", "world_screen_backing_shader"))
+        .withColorTargetState(new com.mojang.renderpearl.api.pipeline.ColorTargetState(
+            BlendFunction.TRANSLUCENT
+        ))
+        .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS, false))
+        .withCull(false)
+        .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
+        .build();
+
+    private static final RenderPipeline COLOR_SHADER = RenderPipeline.builder(
+            WORLD_COLOR_SNIPPET
+        )
+        .withLocation(Identifier.fromNamespaceAndPath("spatialweb", "world_screen_chrome_shader"))
+        .withColorTargetState(new com.mojang.renderpearl.api.pipeline.ColorTargetState(
+            BlendFunction.TRANSLUCENT
+        ))
+        .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS, false))
+        .withCull(false)
+        .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
+        .build();
+
+    private static final Object IRIS_API_INSTANCE;
+    private static final Method IRIS_IS_SHADER_PACK_IN_USE;
+
+    static {
+        Object api = null;
+        Method method = null;
+        if (net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("iris")) {
+            try {
+                Class<?> irisApiClass = Class.forName("net.irisshaders.iris.api.v0.IrisApi");
+                Method getInstance = irisApiClass.getMethod("getInstance");
+                api = getInstance.invoke(null);
+                method = irisApiClass.getMethod("isShaderPackInUse");
+                method.setAccessible(true);
+
+                @SuppressWarnings({"unchecked", "rawtypes"})
+                Class<? extends Enum> programEnum = (Class<? extends Enum>) Class.forName("net.irisshaders.iris.api.v0.IrisProgram");
+                Method assignPipeline = irisApiClass.getMethod("assignPipeline", RenderPipeline.class, programEnum);
+                Object texturedProgram = Enum.valueOf(programEnum, "TEXTURED");
+                Object basicProgram = Enum.valueOf(programEnum, "BASIC");
+                assignPipeline.invoke(api, TEXTURED_TESTED, texturedProgram);
+                assignPipeline.invoke(api, BACKING_TESTED, basicProgram);
+                assignPipeline.invoke(api, COLOR_TESTED, basicProgram);
+            } catch (Throwable ignored) {
+                api = null;
+                method = null;
+            }
+        }
+        IRIS_API_INSTANCE = api;
+        IRIS_IS_SHADER_PACK_IN_USE = method;
+    }
+
+    private static final int VERTEX_RING_FRAMES = 4;
+    private static final int VERTEX_RING_INITIAL_BYTES = 262144;
+
+    private static final class VertexRingSlot {
+        GpuBuffer buffer;
+        int capacity;
+        int pendingMinCapacity = VERTEX_RING_INITIAL_BYTES;
+        int offset;
+
+        void ensureReady() {
+            int desired = Math.max(VERTEX_RING_INITIAL_BYTES, this.pendingMinCapacity);
+            if (this.buffer == null || this.buffer.isClosed() || this.capacity < desired) {
+                close();
+                this.buffer = RenderSystem.getDevice().createBuffer(
+                    () -> "spatialweb vertex ring",
+                    GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_MAP_WRITE,
+                    desired
+                );
+                this.capacity = desired;
+            }
+            this.offset = 0;
+        }
+
+        void close() {
+            if (this.buffer != null) {
+                try {
+                    this.buffer.close();
+                } catch (Throwable ignored) {}
+                this.buffer = null;
+            }
+            this.capacity = 0;
+            this.offset = 0;
+        }
+    }
+
     private static final ByteBufferBuilder VERTEX_BYTES = new ByteBufferBuilder(65536);
+    private static final VertexRingSlot[] VERTEX_RING = {
+        new VertexRingSlot(), new VertexRingSlot(), new VertexRingSlot(), new VertexRingSlot()
+    };
+    private static int vertexRingIndex = 0;
+    private static boolean usePersistentVertexRing = true;
     private static final ArrayDeque<List<GpuBuffer>> IN_FLIGHT = new ArrayDeque<>();
+    private static final List<SpatialScreen> VISIBLE_SCREENS = new ArrayList<>();
+    private static final List<SpatialCallManager.RemoteTile> REMOTE_TILES_SCRATCH = new ArrayList<>();
+    private static final Matrix4f VIEW_MATRIX = new Matrix4f();
+
+    private static boolean cachedShaderInUse = false;
+    private static long lastShaderCheckMs = 0L;
+    private static Object cachedDimLevel = null;
+    private static String cachedDimId = null;
+
+    public static boolean isShaderPackInUse() {
+        if (IRIS_API_INSTANCE == null || IRIS_IS_SHADER_PACK_IN_USE == null) {
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastShaderCheckMs >= 250L) {
+            lastShaderCheckMs = now;
+            try {
+                cachedShaderInUse = Boolean.TRUE.equals(IRIS_IS_SHADER_PACK_IN_USE.invoke(IRIS_API_INSTANCE));
+            } catch (Throwable ignored) {
+                cachedShaderInUse = false;
+            }
+        }
+        return cachedShaderInUse;
+    }
 
     private SpatialWorldRenderer() {}
 
     public static void register() {
+        LevelRenderEvents.AFTER_SOLID_FEATURES.register(SpatialWorldRenderer::renderAfterSolidFeatures);
         LevelRenderEvents.END_MAIN.register(SpatialWorldRenderer::render);
     }
 
-    private static void render(LevelRenderContext context) {
+    private static void renderAfterSolidFeatures(LevelRenderPassRenderContext context) {
+        if (!isShaderPackInUse()) {
+            return;
+        }
+        renderScreens(context.levelState().cameraRenderState, false, context.renderPass());
+    }
+
+    private static void render(LevelRenderPassRenderContext context) {
+        if (isShaderPackInUse()) {
+            return;
+        }
+        renderScreens(context.levelState().cameraRenderState, false, context.renderPass());
+    }
+
+    private static void renderScreens(
+        net.minecraft.client.renderer.state.level.CameraRenderState camera,
+        boolean shaderActive,
+        RenderPass activePass
+    ) {
         if (SpatialVoiceCamBridge.isCapturingCam) return;
         Minecraft client = Minecraft.getInstance();
         if (client.level == null || client.player == null || SpatialManager.SCREENS.isEmpty()) return;
 
-        var camera = context.levelState().cameraRenderState;
         Vec3 cameraPosition = camera.pos;
-        SpatialManager.updateFrame(client, cameraPosition, client.player.getViewVector(1.0f));
-
-        Matrix4f view = new Matrix4f(camera.viewRotationMatrix);
-        var dynamicTransform = RenderSystem.getDynamicUniforms().writeTransform(view);
-        var sampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
-        List<GpuBuffer> frameBuffers = new ArrayList<>();
+        SpatialManager.updateFrame(client, camera);
 
         double maxRenderDist = getMaxRenderDistance(client);
-        String currentDim = (client.level != null) ? client.level.dimension().identifier().toString() : null;
+        if (cachedDimLevel != client.level || cachedDimId == null) {
+            cachedDimLevel = client.level;
+            cachedDimId = client.level.dimension().identifier().toString();
+        }
+        String currentDim = cachedDimId;
 
-        // 1. Solid monitor backing quads: batched across all screens into a single buffer and single draw call
-        BufferBuilder backingVertices = new BufferBuilder(
-            VERTEX_BYTES,
-            PrimitiveTopology.QUADS,
-            DefaultVertexFormat.POSITION_COLOR
-        );
-        boolean hasBacking = false;
-
+        List<SpatialScreen> visibleScreens = VISIBLE_SCREENS;
+        visibleScreens.clear();
         for (SpatialScreen screen : SpatialManager.SCREENS) {
             if (currentDim != null && screen.dimension != null && !currentDim.equals(screen.dimension)) continue;
-            if (!screen.hasActiveTexture()) continue;
+            if (!screen.hasActiveTexture()
+                && !SpatialCallManager.isScreenInCall(screen.id)
+                && SpatialCallManager.getIncomingRequest(screen.id) == null
+                && SpatialCallManager.getOutgoingRequest(screen.id) == null) continue;
             if (screen.screenLifeProgress <= 0.002f) continue;
-            if (screen.minimizeProgress >= 0.999f) continue;
-
-            float renderDistAlpha = computeRenderDistanceAlpha(screen, cameraPosition, maxRenderDist);
-            if (renderDistAlpha <= 0.002f) continue;
-
-            float lifeScale = computeScreenScale(screen);
-            float lifeAlpha = smoothstep(0.0f, 0.65f, screen.screenLifeProgress) * renderDistAlpha;
-            float liftY = (1.0f - smoothstep(0.0f, 1.0f, screen.screenLifeProgress)) * -0.10f;
-
-            Vector3f right = screen.getRight();
-            Vector3f up = screen.getUp();
-            float halfWidth = (screen.width / 2.0f) * lifeScale;
-            float halfHeight = (screen.height / 2.0f) * lifeScale;
-
-            float minP = screen.minimizeProgress;
-            float easeMin = minP * minP * (3.0f - 2.0f * minP);
-            float borderOff = (screen.borderEnabled && screen.borderOpacity > 0.002f) ? screen.borderThickness : 0.0f;
-            float glowStartH = halfHeight + borderOff;
-            float barCenterY = -glowStartH - screen.getHandleGap() - screen.getHandleThickness() * 0.5f;
-
-            float curHalfW = lerp(halfWidth, screen.getBottomBarHalfWidth() * 0.70f, easeMin);
-            float curTopY = lerp(halfHeight, barCenterY, easeMin);
-            float curBottomY = lerp(-halfHeight, barCenterY, easeMin);
-            float minAlphaScale = 1.0f - smoothstep(0.70f, 1.0f, minP);
-
-            Vec3 center = localPoint(screen.position.subtract(cameraPosition), right, up, 0.0f, liftY);
-            Vec3 topLeft = localPoint(center, right, up, -curHalfW, curTopY);
-            Vec3 topRight = localPoint(center, right, up, curHalfW, curTopY);
-            Vec3 bottomRight = localPoint(center, right, up, curHalfW, curBottomY);
-            Vec3 bottomLeft = localPoint(center, right, up, -curHalfW, curBottomY);
-
-            int backingColor = scaleAlpha(0xFF141416, lifeAlpha * minAlphaScale);
-            addColorVertex(backingVertices, topLeft, backingColor);
-            addColorVertex(backingVertices, bottomLeft, backingColor);
-            addColorVertex(backingVertices, bottomRight, backingColor);
-            addColorVertex(backingVertices, topRight, backingColor);
-            hasBacking = true;
+            if (computeRenderDistanceAlpha(screen, cameraPosition, maxRenderDist) <= 0.002f) continue;
+            if (shaderActive && isScreenOccludedByBlocks(client, cameraPosition, screen)) continue;
+            visibleScreens.add(screen);
+        }
+        if (visibleScreens.isEmpty()) {
+            while (!IN_FLIGHT.isEmpty()) {
+                IN_FLIGHT.removeFirst().forEach(GpuBuffer::close);
+            }
+            return;
         }
 
-        if (hasBacking) {
-            try (MeshData backingMesh = backingVertices.build()) {
-                if (backingMesh != null) {
-                    GpuBuffer backingBuffer = RenderSystem.getDevice().createBuffer(
-                        () -> "spatialweb screen backing vertices",
-                        32,
-                        backingMesh.vertexBuffer()
+        if (shaderActive && visibleScreens.size() > 1) {
+            visibleScreens.sort((a, b) -> Double.compare(
+                b.position.distanceToSqr(cameraPosition),
+                a.position.distanceToSqr(cameraPosition)
+            ));
+        }
+
+        VertexRingSlot activeRing = null;
+        if (usePersistentVertexRing) {
+            try {
+                vertexRingIndex = (vertexRingIndex + 1) & (VERTEX_RING_FRAMES - 1);
+                activeRing = VERTEX_RING[vertexRingIndex];
+                activeRing.ensureReady();
+            } catch (Throwable t) {
+                usePersistentVertexRing = false;
+                for (VertexRingSlot slot : VERTEX_RING) {
+                    slot.close();
+                }
+                activeRing = null;
+            }
+        }
+
+        Matrix4f view = VIEW_MATRIX.set(camera.viewRotationMatrix);
+        var dynamicTransform = RenderSystem.getDynamicUniforms().writeTransform(view);
+        var sampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
+        List<GpuBuffer> frameBuffers = null;
+
+        if (shaderActive) {
+            for (SpatialScreen screen : visibleScreens) {
+                if (screen.minimizeProgress < 0.999f) {
+                    BufferBuilder backingVertices = new BufferBuilder(
+                        VERTEX_BYTES,
+                        PrimitiveTopology.QUADS,
+                        DefaultVertexFormat.POSITION_COLOR
                     );
-                    frameBuffers.add(backingBuffer);
-                    drawBacking(
-                        dynamicTransform,
-                        backingBuffer,
-                        backingMesh.drawState().indexCount()
-                    );
+                    if (appendBackingQuad(backingVertices, screen, cameraPosition, maxRenderDist)) {
+                        try (MeshData backingMesh = backingVertices.build()) {
+                            if (backingMesh != null) {
+                                if (frameBuffers == null) frameBuffers = new ArrayList<>();
+                                GpuBufferSlice backingSlice = uploadVertices(activeRing, backingMesh.vertexBuffer(), "spatialweb screen backing vertices", frameBuffers);
+                                drawBacking(dynamicTransform, backingSlice, backingMesh.drawState().indexCount(), true, activePass);
+                            }
+                        }
+                    }
+                    if (frameBuffers == null) frameBuffers = new ArrayList<>();
+                    drawSingleTexturedScreen(screen, cameraPosition, maxRenderDist, dynamicTransform, sampler, activeRing, frameBuffers, true, activePass);
+                }
+
+                BufferBuilder chromeVertices = new BufferBuilder(
+                    VERTEX_BYTES,
+                    PrimitiveTopology.QUADS,
+                    DefaultVertexFormat.POSITION_COLOR
+                );
+                appendScreenChrome(chromeVertices, screen, cameraPosition, maxRenderDist);
+                try (MeshData chromeMesh = chromeVertices.build()) {
+                    if (chromeMesh != null) {
+                        if (frameBuffers == null) frameBuffers = new ArrayList<>();
+                        GpuBufferSlice chromeSlice = uploadVertices(activeRing, chromeMesh.vertexBuffer(), "spatialweb chrome vertices", frameBuffers);
+                        drawColored(dynamicTransform, chromeSlice, chromeMesh.drawState().indexCount(), true, activePass);
+                    }
+                }
+            }
+        } else {
+            // 1. Solid monitor backing quads: batched across all screens into a single buffer and single draw call
+            BufferBuilder backingVertices = new BufferBuilder(
+                VERTEX_BYTES,
+                PrimitiveTopology.QUADS,
+                DefaultVertexFormat.POSITION_COLOR
+            );
+            boolean hasBacking = false;
+            for (SpatialScreen screen : visibleScreens) {
+                if (appendBackingQuad(backingVertices, screen, cameraPosition, maxRenderDist)) {
+                    hasBacking = true;
+                }
+            }
+            if (hasBacking) {
+                try (MeshData backingMesh = backingVertices.build()) {
+                    if (backingMesh != null) {
+                        if (frameBuffers == null) frameBuffers = new ArrayList<>();
+                        GpuBufferSlice backingSlice = uploadVertices(activeRing, backingMesh.vertexBuffer(), "spatialweb screen backing vertices", frameBuffers);
+                        drawBacking(
+                            dynamicTransform,
+                            backingSlice,
+                            backingMesh.drawState().indexCount(),
+                            false,
+                            activePass
+                        );
+                    }
+                }
+            }
+
+            // 2. Main textured browser quads (individual per-screen textures)
+            for (SpatialScreen screen : visibleScreens) {
+                if (frameBuffers == null) frameBuffers = new ArrayList<>();
+                drawSingleTexturedScreen(screen, cameraPosition, maxRenderDist, dynamicTransform, sampler, activeRing, frameBuffers, false, activePass);
+            }
+
+            // 3. Batched screen chrome
+            BufferBuilder chromeVertices = new BufferBuilder(
+                VERTEX_BYTES,
+                PrimitiveTopology.QUADS,
+                DefaultVertexFormat.POSITION_COLOR
+            );
+            for (SpatialScreen screen : visibleScreens) {
+                appendScreenChrome(chromeVertices, screen, cameraPosition, maxRenderDist);
+            }
+            try (MeshData chromeMesh = chromeVertices.build()) {
+                if (chromeMesh != null) {
+                    if (frameBuffers == null) frameBuffers = new ArrayList<>();
+                    GpuBufferSlice chromeSlice = uploadVertices(activeRing, chromeMesh.vertexBuffer(), "spatialweb chrome vertices", frameBuffers);
+                    drawColored(dynamicTransform, chromeSlice, chromeMesh.drawState().indexCount(), false, activePass);
                 }
             }
         }
 
-        // 2. Main textured browser quads (individual per-screen textures)
-        for (SpatialScreen screen : SpatialManager.SCREENS) {
-            if (currentDim != null && screen.dimension != null && !currentDim.equals(screen.dimension)) continue;
-            if (!screen.hasActiveTexture()) continue;
-            if (screen.screenLifeProgress <= 0.002f) continue;
-            if (screen.minimizeProgress >= 0.999f) continue;
-
-            float renderDistAlpha = computeRenderDistanceAlpha(screen, cameraPosition, maxRenderDist);
-            if (renderDistAlpha <= 0.002f) continue;
-
-            float lifeScale = computeScreenScale(screen);
-            float lifeAlpha = smoothstep(0.0f, 0.65f, screen.screenLifeProgress) * renderDistAlpha;
-            float liftY = (1.0f - smoothstep(0.0f, 1.0f, screen.screenLifeProgress)) * -0.10f;
-
-            Vector3f right = screen.getRight();
-            Vector3f up = screen.getUp();
-            float halfWidth = (screen.width / 2.0f) * lifeScale;
-            float halfHeight = (screen.height / 2.0f) * lifeScale;
-
-            float minP = screen.minimizeProgress;
-            float easeMin = minP * minP * (3.0f - 2.0f * minP);
-            float borderOff = (screen.borderEnabled && screen.borderOpacity > 0.002f) ? screen.borderThickness : 0.0f;
-            float glowStartH = halfHeight + borderOff;
-            float barCenterY = -glowStartH - screen.getHandleGap() - screen.getHandleThickness() * 0.5f;
-
-            float curHalfW = lerp(halfWidth, screen.getBottomBarHalfWidth() * 0.70f, easeMin);
-            float curTopY = lerp(halfHeight, barCenterY, easeMin);
-            float curBottomY = lerp(-halfHeight, barCenterY, easeMin);
-            float minAlphaScale = 1.0f - smoothstep(0.70f, 1.0f, minP);
-            int screenQuadColor = scaleAlpha(0xFFFFFFFF, lifeAlpha * minAlphaScale);
-
-            Vec3 center = localPoint(screen.position.subtract(cameraPosition), right, up, 0.0f, liftY);
-            Vec3 topLeft = localPoint(center, right, up, -curHalfW, curTopY);
-            Vec3 topRight = localPoint(center, right, up, curHalfW, curTopY);
-            Vec3 bottomRight = localPoint(center, right, up, curHalfW, curBottomY);
-            Vec3 bottomLeft = localPoint(center, right, up, -curHalfW, curBottomY);
-
-            BufferBuilder vertices = new BufferBuilder(
-                VERTEX_BYTES,
-                PrimitiveTopology.QUADS,
-                DefaultVertexFormat.POSITION_TEX_COLOR
-            );
-            addVertex(vertices, topLeft, 0.0f, 0.0f, screenQuadColor);
-            addVertex(vertices, bottomLeft, 0.0f, 1.0f, screenQuadColor);
-            addVertex(vertices, bottomRight, 1.0f, 1.0f, screenQuadColor);
-            addVertex(vertices, topRight, 1.0f, 0.0f, screenQuadColor);
-
-            try (MeshData mesh = vertices.buildOrThrow()) {
-                GpuBuffer vertexBuffer = RenderSystem.getDevice().createBuffer(
-                    () -> "spatialweb screen vertices",
-                    32,
-                    mesh.vertexBuffer()
-                );
-                frameBuffers.add(vertexBuffer);
-                drawTextured(
-                    dynamicTransform,
-                    screen.getActiveTextureView(),
-                    sampler,
-                    vertexBuffer,
-                    mesh.drawState().indexCount()
-                );
-            }
+        if (frameBuffers != null && !frameBuffers.isEmpty()) {
+            IN_FLIGHT.addLast(frameBuffers);
         }
-
-        BufferBuilder chromeVertices = new BufferBuilder(
-            VERTEX_BYTES,
-            PrimitiveTopology.QUADS,
-            DefaultVertexFormat.POSITION_COLOR
-        );
-        for (SpatialScreen screen : SpatialManager.SCREENS) {
-            if (currentDim != null && screen.dimension != null && !currentDim.equals(screen.dimension)) continue;
-            if (!screen.hasActiveTexture()) continue;
-            if (screen.screenLifeProgress <= 0.002f) continue;
-
-            float renderDistAlpha = computeRenderDistanceAlpha(screen, cameraPosition, maxRenderDist);
-            if (renderDistAlpha <= 0.002f) continue;
-
-            float lifeScale = computeScreenScale(screen);
-            float lifeAlpha = smoothstep(0.0f, 0.65f, screen.screenLifeProgress) * renderDistAlpha;
-            float liftY = (1.0f - smoothstep(0.0f, 1.0f, screen.screenLifeProgress)) * -0.10f;
-
-            Vector3f right = screen.getRight();
-            Vector3f up = screen.getUp();
-            float halfWidth = (screen.width / 2.0f) * lifeScale;
-            float halfHeight = (screen.height / 2.0f) * lifeScale;
-            Vec3 center = localPoint(screen.position.subtract(cameraPosition), right, up, 0.0f, liftY);
-            buildScreenChrome(chromeVertices, screen, center, right, up, halfWidth, halfHeight, lifeAlpha);
-        }
-        try (MeshData chromeMesh = chromeVertices.build()) {
-            if (chromeMesh != null) {
-                GpuBuffer chromeBuffer = RenderSystem.getDevice().createBuffer(
-                    () -> "spatialweb chrome vertices",
-                    32,
-                    chromeMesh.vertexBuffer()
-                );
-                frameBuffers.add(chromeBuffer);
-                drawColored(dynamicTransform, chromeBuffer, chromeMesh.drawState().indexCount());
-            }
-        }
-
-        IN_FLIGHT.addLast(frameBuffers);
-        while (IN_FLIGHT.size() > 4) {
+        while (IN_FLIGHT.size() > VERTEX_RING_FRAMES) {
             IN_FLIGHT.removeFirst().forEach(GpuBuffer::close);
         }
+    }
+
+    public static void cleanupGpuResources() {
+        for (VertexRingSlot slot : VERTEX_RING) {
+            slot.close();
+        }
+        while (!IN_FLIGHT.isEmpty()) {
+            IN_FLIGHT.removeFirst().forEach(GpuBuffer::close);
+        }
+    }
+
+    private static GpuBufferSlice uploadVertices(
+        VertexRingSlot ringSlot,
+        java.nio.ByteBuffer vertexBytes,
+        String debugName,
+        List<GpuBuffer> legacyFallbackBuffers
+    ) {
+        int byteLen = vertexBytes != null ? vertexBytes.remaining() : 0;
+        if (ringSlot != null && ringSlot.buffer != null && !ringSlot.buffer.isClosed() && byteLen > 0) {
+            int alignedOff = (ringSlot.offset + 15) & ~15;
+            if (alignedOff + byteLen <= ringSlot.capacity) {
+                try (var view = ringSlot.buffer.map(alignedOff, byteLen, false, true)) {
+                    java.nio.ByteBuffer dst = view.data();
+                    dst.clear();
+                    dst.put(vertexBytes.duplicate());
+                    ringSlot.offset = alignedOff + byteLen;
+                    return ringSlot.buffer.slice(alignedOff, byteLen);
+                } catch (Throwable t) {
+                    usePersistentVertexRing = false;
+                    for (VertexRingSlot s : VERTEX_RING) {
+                        s.close();
+                    }
+                }
+            } else {
+                ringSlot.pendingMinCapacity = Math.max(
+                    ringSlot.pendingMinCapacity,
+                    Integer.highestOneBit(Math.max(VERTEX_RING_INITIAL_BYTES, (alignedOff + byteLen) * 2 - 1))
+                );
+            }
+        }
+        GpuBuffer fallback = RenderSystem.getDevice().createBuffer(
+            () -> debugName,
+            GpuBuffer.USAGE_VERTEX,
+            vertexBytes
+        );
+        legacyFallbackBuffers.add(fallback);
+        return fallback.slice();
+    }
+
+    private static boolean appendBackingQuad(
+        BufferBuilder backingVertices,
+        SpatialScreen screen,
+        Vec3 cameraPosition,
+        double maxRenderDist
+    ) {
+        if (screen.minimizeProgress >= 0.999f) return false;
+        float renderDistAlpha = computeRenderDistanceAlpha(screen, cameraPosition, maxRenderDist);
+        if (renderDistAlpha <= 0.002f) return false;
+
+        float lifeScale = computeScreenScale(screen);
+        float lifeAlpha = smoothstep(0.0f, 0.65f, screen.screenLifeProgress) * renderDistAlpha;
+        float liftY = (1.0f - smoothstep(0.0f, 1.0f, screen.screenLifeProgress)) * -0.10f;
+
+        Vector3f right = screen.getRight();
+        Vector3f up = screen.getUp();
+        float halfWidth = (screen.width / 2.0f) * lifeScale;
+        float halfHeight = (screen.height / 2.0f) * lifeScale;
+
+        float minP = screen.minimizeProgress;
+        float easeMin = minP * minP * (3.0f - 2.0f * minP);
+        float borderOff = (screen.borderEnabled && screen.borderOpacity > 0.002f) ? screen.borderThickness : 0.0f;
+        float glowStartH = halfHeight + borderOff;
+        float barCenterY = -glowStartH - screen.getHandleGap() - screen.getHandleThickness() * 0.5f;
+
+        float curHalfW = lerp(halfWidth, screen.getBottomBarHalfWidth() * 0.70f, easeMin);
+        float curTopY = lerp(halfHeight, barCenterY, easeMin);
+        float curBottomY = lerp(-halfHeight, barCenterY, easeMin);
+        float minAlphaScale = 1.0f - smoothstep(0.70f, 1.0f, minP);
+
+        Vec3 center = localPoint(screen.position.subtract(cameraPosition), right, up, 0.0f, liftY);
+        Vec3 topLeft = localPoint(center, right, up, -curHalfW, curTopY);
+        Vec3 topRight = localPoint(center, right, up, curHalfW, curTopY);
+        Vec3 bottomRight = localPoint(center, right, up, curHalfW, curBottomY);
+        Vec3 bottomLeft = localPoint(center, right, up, -curHalfW, curBottomY);
+
+        int backingColor = scaleAlpha(0xFF141416, lifeAlpha * minAlphaScale);
+        addColorVertex(backingVertices, topLeft, backingColor);
+        addColorVertex(backingVertices, bottomLeft, backingColor);
+        addColorVertex(backingVertices, bottomRight, backingColor);
+        addColorVertex(backingVertices, topRight, backingColor);
+        return true;
+    }
+
+    private static void drawSingleTexturedScreen(
+        SpatialScreen screen,
+        Vec3 cameraPosition,
+        double maxRenderDist,
+        GpuBufferSlice dynamicTransform,
+        com.mojang.renderpearl.api.textures.GpuSampler sampler,
+        VertexRingSlot ringSlot,
+        List<GpuBuffer> frameBuffers,
+        boolean shaderActive,
+        RenderPass activePass
+    ) {
+        boolean minimized = screen.minimizeProgress >= 0.999f;
+        boolean hasBanner = SpatialCallManager.getIncomingRequest(screen.id) != null
+            || SpatialCallManager.getOutgoingRequest(screen.id) != null;
+        if (minimized && !hasBanner) return;
+        float renderDistAlpha = computeRenderDistanceAlpha(screen, cameraPosition, maxRenderDist);
+        if (renderDistAlpha <= 0.002f) return;
+
+        float lifeScale = computeScreenScale(screen);
+        float lifeAlpha = smoothstep(0.0f, 0.65f, screen.screenLifeProgress) * renderDistAlpha;
+        float liftY = (1.0f - smoothstep(0.0f, 1.0f, screen.screenLifeProgress)) * -0.10f;
+
+        Vector3f right = screen.getRight();
+        Vector3f up = screen.getUp();
+        Vec3 center = localPoint(screen.position.subtract(cameraPosition), right, up, 0.0f, liftY);
+
+        if (hasBanner) {
+            drawCallRequestBannerTextured(
+                screen, center, right, up, lifeScale, lifeAlpha,
+                dynamicTransform, sampler, ringSlot, frameBuffers, shaderActive, activePass
+            );
+        }
+        if (minimized) return;
+
+        float halfWidth = (screen.width / 2.0f) * lifeScale;
+        float halfHeight = (screen.height / 2.0f) * lifeScale;
+
+        float minP = screen.minimizeProgress;
+        float easeMin = minP * minP * (3.0f - 2.0f * minP);
+        float borderOff = (screen.borderEnabled && screen.borderOpacity > 0.002f) ? screen.borderThickness : 0.0f;
+        float glowStartH = halfHeight + borderOff;
+        float barCenterY = -glowStartH - screen.getHandleGap() - screen.getHandleThickness() * 0.5f;
+
+        float curHalfW = lerp(halfWidth, screen.getBottomBarHalfWidth() * 0.70f, easeMin);
+        float curTopY = lerp(halfHeight, barCenterY, easeMin);
+        float curBottomY = lerp(-halfHeight, barCenterY, easeMin);
+        float minAlphaScale = 1.0f - smoothstep(0.70f, 1.0f, minP);
+        int screenQuadColor = scaleAlpha(0xFFFFFFFF, lifeAlpha * minAlphaScale);
+
+        if (SpatialCallManager.isScreenInCall(screen.id)) {
+            drawCallOverlaySurface(
+                screen,
+                center,
+                right,
+                up,
+                curHalfW,
+                curTopY,
+                curBottomY,
+                lifeAlpha * minAlphaScale,
+                dynamicTransform,
+                sampler,
+                ringSlot,
+                frameBuffers,
+                shaderActive,
+                activePass
+            );
+            return;
+        }
+        if (screen.getActiveTextureView() == null) return;
+        Vec3 topLeft = localPoint(center, right, up, -curHalfW, curTopY);
+        Vec3 topRight = localPoint(center, right, up, curHalfW, curTopY);
+        Vec3 bottomRight = localPoint(center, right, up, curHalfW, curBottomY);
+        Vec3 bottomLeft = localPoint(center, right, up, -curHalfW, curBottomY);
+
+        BufferBuilder vertices = new BufferBuilder(
+            VERTEX_BYTES,
+            PrimitiveTopology.QUADS,
+            DefaultVertexFormat.POSITION_TEX_COLOR
+        );
+        addVertex(vertices, topLeft, 0.0f, 0.0f, screenQuadColor);
+        addVertex(vertices, bottomLeft, 0.0f, 1.0f, screenQuadColor);
+        addVertex(vertices, bottomRight, 1.0f, 1.0f, screenQuadColor);
+        addVertex(vertices, topRight, 1.0f, 0.0f, screenQuadColor);
+
+        try (MeshData mesh = vertices.buildOrThrow()) {
+            GpuBufferSlice vertexSlice = uploadVertices(ringSlot, mesh.vertexBuffer(), "spatialweb screen vertices", frameBuffers);
+            drawTextured(
+                dynamicTransform,
+                screen.getActiveTextureView(),
+                sampler,
+                vertexSlice,
+                mesh.drawState().indexCount(),
+                shaderActive,
+                activePass
+            );
+        }
+    }
+
+    private static void drawCallRequestBannerTextured(
+        SpatialScreen screen,
+        Vec3 center,
+        Vector3f right,
+        Vector3f up,
+        float lifeScale,
+        float alpha,
+        GpuBufferSlice dynamicTransform,
+        com.mojang.renderpearl.api.textures.GpuSampler sampler,
+        VertexRingSlot ringSlot,
+        List<GpuBuffer> frameBuffers,
+        boolean shaderActive,
+        RenderPass activePass
+    ) {
+        if (alpha <= 0.002f) return;
+        boolean incoming = SpatialCallManager.getIncomingRequest(screen.id) != null;
+        if (!incoming && SpatialCallManager.getOutgoingRequest(screen.id) == null) return;
+
+        var infoView = SpatialCallManager.getOrCreateCallBannerInfoTexture(screen);
+        SpatialScreen.CallBannerLayout bl = screen.computeCallBannerLayout(lifeScale);
+        Vector3f normal = screen.getNormal();
+        double camDot = center.x * normal.x + center.y * normal.y + center.z * normal.z;
+        float backSign = camDot >= 0.0 ? 1.0f : -1.0f;
+        Vec3 bannerCenter = offset3D(center, normal, -backSign * 0.002f, right, 0.0f);
+        int quadCol = scaleAlpha(0xFFFFFFFF, alpha);
+        float sf = screen.getScaleFactor();
+
+        if (infoView != null) {
+            drawTexturedLocalQuad(
+                bannerCenter, right, up,
+                -bl.pillHalfW(), bl.pillY0(), bl.pillHalfW(), bl.pillY1(),
+                quadCol, infoView, dynamicTransform, sampler, ringSlot, frameBuffers, shaderActive, activePass
+            );
+        }
+
+        if (incoming) {
+            boolean accHover = screen.callReqAcceptHoverProgress > 0.3f;
+            float accExpand = 0.005f * sf * screen.callReqAcceptHoverProgress;
+            var accView = SpatialCallManager.getOrCreateSideActionTexture("ACCEPT", accHover);
+            if (accView != null) {
+                float x0 = -bl.pillHalfW() - bl.sideGap() - bl.sideBtnW() - accExpand;
+                float x1 = -bl.pillHalfW() - bl.sideGap() + accExpand;
+                drawTexturedLocalQuad(
+                    bannerCenter, right, up,
+                    x0, bl.btnY0() - accExpand, x1, bl.btnY1() + accExpand,
+                    quadCol, accView, dynamicTransform, sampler, ringSlot, frameBuffers, shaderActive, activePass
+                );
+            }
+
+            boolean decHover = screen.callReqDeclineHoverProgress > 0.3f;
+            float decExpand = 0.005f * sf * screen.callReqDeclineHoverProgress;
+            var decView = SpatialCallManager.getOrCreateSideActionTexture("DECLINE", decHover);
+            if (decView != null) {
+                float x0 = bl.pillHalfW() + bl.sideGap() - decExpand;
+                float x1 = bl.pillHalfW() + bl.sideGap() + bl.sideBtnW() + decExpand;
+                drawTexturedLocalQuad(
+                    bannerCenter, right, up,
+                    x0, bl.btnY0() - decExpand, x1, bl.btnY1() + decExpand,
+                    quadCol, decView, dynamicTransform, sampler, ringSlot, frameBuffers, shaderActive, activePass
+                );
+            }
+        } else {
+            boolean canHover = screen.callReqCancelHoverProgress > 0.3f;
+            float canExpand = 0.005f * sf * screen.callReqCancelHoverProgress;
+            var canView = SpatialCallManager.getOrCreateSideActionTexture("CANCEL", canHover);
+            if (canView != null) {
+                float x0 = bl.pillHalfW() + bl.sideGap() - canExpand;
+                float x1 = bl.pillHalfW() + bl.sideGap() + bl.sideBtnW() + canExpand;
+                drawTexturedLocalQuad(
+                    bannerCenter, right, up,
+                    x0, bl.btnY0() - canExpand, x1, bl.btnY1() + canExpand,
+                    quadCol, canView, dynamicTransform, sampler, ringSlot, frameBuffers, shaderActive, activePass
+                );
+            }
+        }
+    }
+
+    private static void drawCallOverlaySurface(
+        SpatialScreen screen,
+        Vec3 center,
+        Vector3f right,
+        Vector3f up,
+        float curHalfW,
+        float curTopY,
+        float curBottomY,
+        float alpha,
+        GpuBufferSlice dynamicTransform,
+        com.mojang.renderpearl.api.textures.GpuSampler sampler,
+        VertexRingSlot ringSlot,
+        List<GpuBuffer> frameBuffers,
+        boolean shaderActive,
+        RenderPass activePass
+    ) {
+        if (alpha <= 0.002f) return;
+        int quadColor = scaleAlpha(0xFFFFFFFF, alpha);
+        List<SpatialCallManager.RemoteTile> tiles = REMOTE_TILES_SCRATCH;
+        SpatialCallManager.fillRemoteTilesForScreen(screen.id, tiles);
+        int n = tiles.size();
+        if (n > 0) {
+            int cols = (n == 1) ? 1 : (n <= 4 ? 2 : 3);
+            int rows = (int) Math.ceil((double) n / cols);
+            float pad = 0.01f;
+            for (int i = 0; i < n; i++) {
+                SpatialCallManager.RemoteTile tile = tiles.get(i);
+                if (tile.textureView() == null) continue;
+                int col = i % cols;
+                int row = i / cols;
+                float u0 = (float) col / cols + pad;
+                float u1 = (float) (col + 1) / cols - pad;
+                float v0 = (float) row / rows + pad;
+                float v1 = (float) (row + 1) / rows - pad;
+                drawTexturedSubQuad(
+                    center, right, up, curHalfW, curTopY, curBottomY,
+                    u0, v0, u1, v1, quadColor,
+                    tile.textureView(), dynamicTransform, sampler, ringSlot, frameBuffers, shaderActive, activePass
+                );
+            }
+        }
+        tiles.clear();
+
+        // Self-view Picture-in-Picture (slightly forward so it overlays remote grid cleanly)
+        var selfView = SpatialCallManager.getLocalPreviewTextureView(screen.id);
+        if (selfView != null) {
+            Vec3 pipCenter = offset3D(center, screen.getNormal(), 0.0015f, right, 0.0f);
+            drawTexturedSubQuad(
+                pipCenter, right, up, curHalfW, curTopY, curBottomY,
+                0.76f, 0.60f, 0.96f, 0.81f, quadColor,
+                selfView, dynamicTransform, sampler, ringSlot, frameBuffers, shaderActive, activePass
+            );
+        }
+    }
+
+    private static void drawTexturedSubQuad(
+        Vec3 center,
+        Vector3f right,
+        Vector3f up,
+        float curHalfW,
+        float curTopY,
+        float curBottomY,
+        float u0,
+        float v0,
+        float u1,
+        float v1,
+        int quadColor,
+        com.mojang.renderpearl.api.textures.GpuTextureView textureView,
+        GpuBufferSlice dynamicTransform,
+        com.mojang.renderpearl.api.textures.GpuSampler sampler,
+        VertexRingSlot ringSlot,
+        List<GpuBuffer> frameBuffers,
+        boolean shaderActive,
+        RenderPass activePass
+    ) {
+        if (textureView == null) return;
+        float x0 = lerp(-curHalfW, curHalfW, u0);
+        float x1 = lerp(-curHalfW, curHalfW, u1);
+        float yTop = lerp(curTopY, curBottomY, v0);
+        float yBot = lerp(curTopY, curBottomY, v1);
+        drawTexturedLocalQuad(
+            center, right, up,
+            x0, yBot, x1, yTop,
+            quadColor, textureView, dynamicTransform, sampler, ringSlot, frameBuffers, shaderActive, activePass
+        );
+    }
+
+    private static void drawTexturedLocalQuad(
+        Vec3 center,
+        Vector3f right,
+        Vector3f up,
+        float x0,
+        float y0,
+        float x1,
+        float y1,
+        int quadColor,
+        com.mojang.renderpearl.api.textures.GpuTextureView textureView,
+        GpuBufferSlice dynamicTransform,
+        com.mojang.renderpearl.api.textures.GpuSampler sampler,
+        VertexRingSlot ringSlot,
+        List<GpuBuffer> frameBuffers,
+        boolean shaderActive,
+        RenderPass activePass
+    ) {
+        if (textureView == null) return;
+        Vec3 tl = localPoint(center, right, up, x0, y1);
+        Vec3 bl = localPoint(center, right, up, x0, y0);
+        Vec3 br = localPoint(center, right, up, x1, y0);
+        Vec3 tr = localPoint(center, right, up, x1, y1);
+
+        BufferBuilder vertices = new BufferBuilder(
+            VERTEX_BYTES,
+            PrimitiveTopology.QUADS,
+            DefaultVertexFormat.POSITION_TEX_COLOR
+        );
+        addVertex(vertices, tl, 0.0f, 0.0f, quadColor);
+        addVertex(vertices, bl, 0.0f, 1.0f, quadColor);
+        addVertex(vertices, br, 1.0f, 1.0f, quadColor);
+        addVertex(vertices, tr, 1.0f, 0.0f, quadColor);
+
+        try (MeshData mesh = vertices.buildOrThrow()) {
+            GpuBufferSlice vertexSlice = uploadVertices(ringSlot, mesh.vertexBuffer(), "spatialweb quad vertices", frameBuffers);
+            drawTextured(
+                dynamicTransform,
+                textureView,
+                sampler,
+                vertexSlice,
+                mesh.drawState().indexCount(),
+                shaderActive,
+                activePass
+            );
+        }
+    }
+
+    private static void drawCallOverlayChrome(
+        BufferBuilder vertices,
+        SpatialScreen screen,
+        Vec3 center,
+        Vector3f right,
+        Vector3f up,
+        Vector3f normal,
+        float backSign,
+        float halfW,
+        float halfH,
+        float alpha
+    ) {
+        Vec3 tilePlane = offset3D(center, normal, -backSign * 0.0028f, normal, 0.0f);
+        Vec3 hudPlane = offset3D(center, normal, -backSign * 0.0046f, normal, 0.0f);
+
+        List<SpatialCallManager.RemoteTile> tiles = REMOTE_TILES_SCRATCH;
+        SpatialCallManager.fillRemoteTilesForScreen(screen.id, tiles);
+        int n = tiles.size();
+        if (n == 0) {
+            // Waiting for peer placeholder
+            int cardCol = scaleAlpha(0xD80B1320, alpha);
+            addRect(vertices, tilePlane, right, up, -halfW * 0.96f, -halfH * 0.92f, halfW * 0.96f, halfH * 0.92f, cardCol);
+            addCircle(vertices, hudPlane, right, up, 0.0f, halfH * 0.08f, Math.min(halfW, halfH) * 0.08f, scaleAlpha(0xFF38BDF8, alpha));
+        } else {
+            int cols = (n == 1) ? 1 : (n <= 4 ? 2 : 3);
+            int rows = (int) Math.ceil((double) n / cols);
+            float pad = 0.01f;
+            for (int i = 0; i < n; i++) {
+                SpatialCallManager.RemoteTile tile = tiles.get(i);
+                int col = i % cols;
+                int row = i / cols;
+                float u0 = (float) col / cols + pad;
+                float u1 = (float) (col + 1) / cols - pad;
+                float v0 = (float) row / rows + pad;
+                float v1 = (float) (row + 1) / rows - pad;
+                float lx0 = lerp(-halfW, halfW, u0);
+                float lx1 = lerp(-halfW, halfW, u1);
+                float lyTop = lerp(halfH, -halfH, v0);
+                float lyBot = lerp(halfH, -halfH, v1);
+
+                if (tile.textureView() == null) {
+                    addRect(vertices, tilePlane, right, up, lx0, lyBot, lx1, lyTop, scaleAlpha(0xDC0C1422, alpha));
+                    // Avatar silhouette when peer camera is muted or connecting
+                    float avatarR = Math.min(lx1 - lx0, lyTop - lyBot) * 0.14f;
+                    float mcx = (lx0 + lx1) * 0.5f;
+                    float mcy = (lyBot + lyTop) * 0.5f;
+                    int avatarCol = scaleAlpha(tile.camEnabled() ? 0xFF38BDF8 : 0xFF64748B, alpha);
+                    addCircle(vertices, hudPlane, right, up, mcx, mcy + avatarR * 0.45f, avatarR * 0.65f, avatarCol);
+                    addPillH(vertices, hudPlane, right, up, mcx - avatarR * 1.1f, mcy - avatarR * 1.15f, mcx + avatarR * 1.1f, mcy - avatarR * 0.25f, avatarCol);
+                }
+                // Crisp subtle border around each tile
+                float rimT = 0.005f;
+                int rimCol = scaleAlpha(0x6038BDF8, alpha);
+                addRect(vertices, hudPlane, right, up, lx0, lyTop - rimT, lx1, lyTop, rimCol);
+                addRect(vertices, hudPlane, right, up, lx0, lyBot, lx1, lyBot + rimT, rimCol);
+                addRect(vertices, hudPlane, right, up, lx0, lyBot, lx0 + rimT, lyTop, rimCol);
+                addRect(vertices, hudPlane, right, up, lx1 - rimT, lyBot, lx1, lyTop, rimCol);
+            }
+        }
+
+        tiles.clear();
+
+        // Self PiP frame border
+        if (SpatialCallManager.getLocalPreviewTextureView(screen.id) != null) {
+            float px0 = lerp(-halfW, halfW, 0.76f);
+            float px1 = lerp(-halfW, halfW, 0.96f);
+            float pyTop = lerp(halfH, -halfH, 0.60f);
+            float pyBot = lerp(halfH, -halfH, 0.81f);
+            float rimT = 0.005f;
+            int pipCol = scaleAlpha(0xCC34D399, alpha);
+            addRect(vertices, hudPlane, right, up, px0 - rimT, pyTop, px1 + rimT, pyTop + rimT, pipCol);
+            addRect(vertices, hudPlane, right, up, px0 - rimT, pyBot - rimT, px1 + rimT, pyBot, pipCol);
+            addRect(vertices, hudPlane, right, up, px0 - rimT, pyBot, px0, pyTop, pipCol);
+            addRect(vertices, hudPlane, right, up, px1, pyBot, px1 + rimT, pyTop, pipCol);
+        }
+
+        // Top-left live call indicator dot
+        float badgeX = lerp(-halfW, halfW, 0.045f);
+        float badgeY = lerp(halfH, -halfH, 0.055f);
+        float pulse = 0.65f + 0.35f * (float) Math.sin(System.currentTimeMillis() * 0.006);
+        addCircle(vertices, hudPlane, right, up, badgeX, badgeY, Math.min(halfW, halfH) * 0.025f, scaleAlpha(0xFF34D399, alpha * pulse));
+
+        // Bottom Floating Glass Control Bar
+        float barX0 = lerp(-halfW, halfW, SpatialCallManager.CAM_BTN_U_MIN - 0.02f);
+        float barX1 = lerp(-halfW, halfW, SpatialCallManager.END_BTN_U_MAX + 0.02f);
+        float barTop = lerp(halfH, -halfH, SpatialCallManager.CTRL_BAR_V_MIN - 0.01f);
+        float barBot = lerp(halfH, -halfH, SpatialCallManager.CTRL_BAR_V_MAX + 0.01f);
+        addPillH(vertices, tilePlane, right, up, barX0, barBot, barX1, barTop, scaleAlpha(0xDC080D16, alpha));
+        addPillOuterGlow(vertices, tilePlane, right, up, barX0, barBot, barX1, barTop, 0x6038BDF8, 0.6f * alpha);
+
+        boolean camOn = SpatialCallManager.isCallCamEnabled(screen.id);
+        boolean micOn = SpatialCallManager.isCallMicEnabled(screen.id) && SpatialVoiceMicBridge.isVoicechatAvailable();
+
+        drawCallControlButton3D(
+            vertices, hudPlane, right, up, halfW, halfH,
+            SpatialCallManager.CAM_BTN_U_MIN, SpatialCallManager.CAM_BTN_U_MAX,
+            camOn ? 0xFF0EA5E9 : 0xFF334155,
+            screen.callCamHoverProgress, alpha, 0
+        );
+        drawCallControlButton3D(
+            vertices, hudPlane, right, up, halfW, halfH,
+            SpatialCallManager.MIC_BTN_U_MIN, SpatialCallManager.MIC_BTN_U_MAX,
+            micOn ? 0xFF10B981 : 0xFF334155,
+            screen.callMicHoverProgress, alpha, 1
+        );
+        if (micOn) {
+            float micLvl = SpatialVoiceMicBridge.getLiveMicLevel();
+            if (micLvl > 0.05f) {
+                float mx0 = lerp(-halfW, halfW, SpatialCallManager.MIC_BTN_U_MIN);
+                float mx1 = lerp(-halfW, halfW, SpatialCallManager.MIC_BTN_U_MAX);
+                float myTop = lerp(halfH, -halfH, SpatialCallManager.CTRL_BAR_V_MIN);
+                float myBot = lerp(halfH, -halfH, SpatialCallManager.CTRL_BAR_V_MAX);
+                addPillOuterGlow(
+                    vertices, hudPlane, right, up,
+                    mx0, myBot, mx1, myTop,
+                    0xCC34D399, Math.clamp(0.35f + micLvl * 0.65f, 0.0f, 1.0f) * alpha
+                );
+            }
+        }
+        drawCallControlButton3D(
+            vertices, hudPlane, right, up, halfW, halfH,
+            SpatialCallManager.END_BTN_U_MIN, SpatialCallManager.END_BTN_U_MAX,
+            0xFFEF4444,
+            screen.callEndHoverProgress, alpha, 2
+        );
+    }
+
+    private static void drawCallControlButton3D(
+        BufferBuilder vertices,
+        Vec3 plane,
+        Vector3f right,
+        Vector3f up,
+        float halfW,
+        float halfH,
+        float uMin,
+        float uMax,
+        int baseColor,
+        float hoverProgress,
+        float alpha,
+        int iconKind
+    ) {
+        float x0 = lerp(-halfW, halfW, uMin);
+        float x1 = lerp(-halfW, halfW, uMax);
+        float yTop = lerp(halfH, -halfH, SpatialCallManager.CTRL_BAR_V_MIN);
+        float yBot = lerp(halfH, -halfH, SpatialCallManager.CTRL_BAR_V_MAX);
+        float expand = 0.004f * hoverProgress;
+        int pillCol = scaleAlpha(lerpColor(baseColor, 0xFFFFFFFF, 0.25f * hoverProgress), alpha * (0.85f + 0.15f * hoverProgress));
+        addPillH(vertices, plane, right, up, x0 - expand, yBot - expand, x1 + expand, yTop + expand, pillCol);
+
+        float cx = (x0 + x1) * 0.5f;
+        float cy = (yBot + yTop) * 0.5f;
+        float r = Math.min(x1 - x0, yTop - yBot) * 0.26f;
+        int iconCol = scaleAlpha(0xFFFFFFFF, alpha);
+        if (iconKind == 0) {
+            // Camera body + lens
+            addRect(vertices, plane, right, up, cx - r * 1.1f, cy - r * 0.65f, cx + r * 0.45f, cy + r * 0.65f, iconCol);
+            addRect(vertices, plane, right, up, cx + r * 0.5f, cy - r * 0.45f, cx + r * 1.1f, cy + r * 0.45f, iconCol);
+        } else if (iconKind == 1) {
+            // Microphone capsule + stand
+            addPillH(vertices, plane, right, up, cx - r * 0.45f, cy - r * 0.25f, cx + r * 0.45f, cy + r * 0.95f, iconCol);
+            addRect(vertices, plane, right, up, cx - r * 0.14f, cy - r * 0.95f, cx + r * 0.14f, cy - r * 0.25f, iconCol);
+            addRect(vertices, plane, right, up, cx - r * 0.55f, cy - r * 0.95f, cx + r * 0.55f, cy - r * 0.72f, iconCol);
+        } else {
+            // Hang-up bar
+            addPillH(vertices, plane, right, up, cx - r * 1.15f, cy - r * 0.28f, cx + r * 1.15f, cy + r * 0.28f, iconCol);
+        }
+    }
+
+    private static void appendScreenChrome(
+        BufferBuilder chromeVertices,
+        SpatialScreen screen,
+        Vec3 cameraPosition,
+        double maxRenderDist
+    ) {
+        float renderDistAlpha = computeRenderDistanceAlpha(screen, cameraPosition, maxRenderDist);
+        if (renderDistAlpha <= 0.002f) return;
+
+        float lifeScale = computeScreenScale(screen);
+        float lifeAlpha = smoothstep(0.0f, 0.65f, screen.screenLifeProgress) * renderDistAlpha;
+        float liftY = (1.0f - smoothstep(0.0f, 1.0f, screen.screenLifeProgress)) * -0.10f;
+
+        Vector3f right = screen.getRight();
+        Vector3f up = screen.getUp();
+        float halfWidth = (screen.width / 2.0f) * lifeScale;
+        float halfHeight = (screen.height / 2.0f) * lifeScale;
+        Vec3 center = localPoint(screen.position.subtract(cameraPosition), right, up, 0.0f, liftY);
+        buildScreenChrome(chromeVertices, screen, center, right, up, halfWidth, halfHeight, lifeAlpha);
+    }
+
+    private static boolean isScreenOccludedByBlocks(Minecraft client, Vec3 cameraPosition, SpatialScreen screen) {
+        if (client == null || client.level == null || client.player == null) return false;
+        Vector3f right = screen.getRight();
+        Vector3f up = screen.getUp();
+        float hw = screen.width * 0.42f;
+        float hh = screen.height * 0.42f;
+        float[] ox = { 0.0f, -hw, hw, -hw, hw };
+        float[] oy = { 0.0f, hh, hh, -hh, -hh };
+        for (int i = 0; i < ox.length; i++) {
+            Vec3 sample = screen.position.add(
+                right.x * ox[i] + up.x * oy[i],
+                right.y * ox[i] + up.y * oy[i],
+                right.z * ox[i] + up.z * oy[i]
+            );
+            Vec3 rayEnd = cameraPosition.lerp(sample, 0.985);
+            BlockHitResult hit = client.level.clip(new ClipContext(
+                cameraPosition,
+                rayEnd,
+                ClipContext.Block.VISUAL,
+                ClipContext.Fluid.NONE,
+                client.player
+            ));
+            if (hit.getType() != HitResult.Type.BLOCK
+                || !client.level.getBlockState(hit.getBlockPos()).canOcclude()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static double getMaxRenderDistance(Minecraft client) {
@@ -432,6 +1188,151 @@ public final class SpatialWorldRenderer {
                 minBarHover, minBarPopupAlpha, screen
             );
         }
+
+        // Floating Call Request Banner outer neon glows (above top bar, outside the browser canvas)
+        if (SpatialCallManager.getIncomingRequest(screen.id) != null
+            || SpatialCallManager.getOutgoingRequest(screen.id) != null) {
+            drawCallRequestBannerGlow(vertices, screen, center, right, up, normal, backSign, computeScreenScale(screen), lifeAlpha);
+        }
+
+        // Screen-to-Screen Call Overlay HUD (tile placeholders, dividers, PiP frame, live badge & 3D control buttons)
+        if (openAlpha > 0.002f && SpatialCallManager.isScreenInCall(screen.id)) {
+            drawCallOverlayChrome(vertices, screen, center, right, up, normal, backSign, halfW, halfH, openAlpha);
+        }
+
+        // Virtual Mouse Mode cursor: shown when keyboard/virtual-mouse mode is active and page hasn't requested Pointer Lock
+        if (SpatialManager.keyboardFocusedScreen == screen
+                && SpatialManager.forcedKeyboardMode
+                && !screen.isPointerLocked
+                && !screen.isCursorHidden
+                && screen.minimizeProgress < 0.05f
+                && openAlpha > 0.01f
+                && screen.lockedCursorX >= 0.0
+                && screen.lockedCursorY >= 0.0) {
+            float u = Math.clamp((float) (screen.lockedCursorX / Math.max(1, screen.getBrowserWidth())), 0.0f, 1.0f);
+            float v = Math.clamp((float) (screen.lockedCursorY / Math.max(1, screen.getBrowserHeight())), 0.0f, 1.0f);
+            float cx = (u - 0.5f) * 2.0f * halfW;
+            float cy = (0.5f - v) * 2.0f * halfH;
+            float cursorSize = Math.clamp(Math.min(halfW, halfH) * 0.065f, 0.016f, 0.042f);
+            Vec3 cursorCenter = offset3D(center, normal, -backSign * 0.003f, normal, 0.0f);
+            Vec3 innerCursorCenter = offset3D(center, normal, -backSign * 0.0042f, normal, 0.0f);
+            drawVirtualCursor(vertices, cursorCenter, innerCursorCenter, right, up, cx, cy, cursorSize, openAlpha * lifeAlpha);
+        }
+    }
+
+    private static void drawCallRequestBannerGlow(
+        BufferBuilder vertices,
+        SpatialScreen screen,
+        Vec3 center,
+        Vector3f right,
+        Vector3f up,
+        Vector3f normal,
+        float backSign,
+        float lifeScale,
+        float alpha
+    ) {
+        if (alpha <= 0.002f) return;
+        boolean incoming = SpatialCallManager.getIncomingRequest(screen.id) != null;
+        if (!incoming && SpatialCallManager.getOutgoingRequest(screen.id) == null) return;
+
+        SpatialScreen.CallBannerLayout bl = screen.computeCallBannerLayout(lifeScale);
+        Vec3 glowCenter = offset3D(center, normal, backSign * 0.002f, normal, 0.0f);
+        float sf = screen.getScaleFactor();
+        float pulse = 0.72f + 0.28f * (float) Math.sin(System.currentTimeMillis() * 0.006);
+
+        int mainGlowColor = incoming ? 0x0038BDF8 : 0x0034D399;
+        addPillOuterGlow(
+            vertices, glowCenter, right, up,
+            -bl.pillHalfW(), bl.pillY0(), bl.pillHalfW(), bl.pillY1(),
+            mainGlowColor, 0.85f * pulse * alpha
+        );
+
+        if (incoming) {
+            float accExpand = 0.005f * sf * screen.callReqAcceptHoverProgress;
+            addPillOuterGlow(
+                vertices, glowCenter, right, up,
+                -bl.pillHalfW() - bl.sideGap() - bl.sideBtnW() - accExpand, bl.btnY0() - accExpand,
+                -bl.pillHalfW() - bl.sideGap() + accExpand, bl.btnY1() + accExpand,
+                0x0010B981, (0.55f + 0.45f * screen.callReqAcceptHoverProgress) * alpha
+            );
+
+            float decExpand = 0.005f * sf * screen.callReqDeclineHoverProgress;
+            addPillOuterGlow(
+                vertices, glowCenter, right, up,
+                bl.pillHalfW() + bl.sideGap() - decExpand, bl.btnY0() - decExpand,
+                bl.pillHalfW() + bl.sideGap() + bl.sideBtnW() + decExpand, bl.btnY1() + decExpand,
+                0x00EF4444, (0.55f + 0.45f * screen.callReqDeclineHoverProgress) * alpha
+            );
+        } else {
+            float canExpand = 0.005f * sf * screen.callReqCancelHoverProgress;
+            addPillOuterGlow(
+                vertices, glowCenter, right, up,
+                bl.pillHalfW() + bl.sideGap() - canExpand, bl.btnY0() - canExpand,
+                bl.pillHalfW() + bl.sideGap() + bl.sideBtnW() + canExpand, bl.btnY1() + canExpand,
+                0x00EF4444, (0.55f + 0.45f * screen.callReqCancelHoverProgress) * alpha
+            );
+        }
+    }
+
+    /** Renders a high-contrast 3D arrow cursor on the screen plane for Virtual Mouse Mode. */
+    private static void drawVirtualCursor(
+        BufferBuilder vertices,
+        Vec3 outlineCenter,
+        Vec3 innerCenter,
+        Vector3f right,
+        Vector3f up,
+        float cx,
+        float cy,
+        float size,
+        float alpha
+    ) {
+        int outlineColor = scaleAlpha(0xFF10141A, alpha);
+        int fillColor = scaleAlpha(0xFFFFFFFF, alpha);
+
+        // Dark outline pass (split into non-overlapping left/right head triangles via degenerate quads + stem quad)
+        Vec3 oTip = cursorPoint(outlineCenter, right, up, cx, cy, size, 0.00f, 0.00f);
+        Vec3 oLeft = cursorPoint(outlineCenter, right, up, cx, cy, size, 0.00f, 0.78f);
+        Vec3 oMid = cursorPoint(outlineCenter, right, up, cx, cy, size, 0.24f, 0.57f);
+        Vec3 oRight = cursorPoint(outlineCenter, right, up, cx, cy, size, 0.58f, 0.56f);
+        addColorQuad(vertices, oTip, oLeft, oMid, oMid, outlineColor);
+        addColorQuad(vertices, oTip, oMid, oRight, oRight, outlineColor);
+        addColorQuad(
+            vertices,
+            cursorPoint(outlineCenter, right, up, cx, cy, size, 0.14f, 0.52f),
+            cursorPoint(outlineCenter, right, up, cx, cy, size, 0.32f, 0.96f),
+            cursorPoint(outlineCenter, right, up, cx, cy, size, 0.46f, 0.90f),
+            cursorPoint(outlineCenter, right, up, cx, cy, size, 0.28f, 0.46f),
+            outlineColor
+        );
+
+        // White interior pass, slightly closer toward camera to prevent z-fighting
+        Vec3 iTip = cursorPoint(innerCenter, right, up, cx, cy, size, 0.055f, 0.13f);
+        Vec3 iLeft = cursorPoint(innerCenter, right, up, cx, cy, size, 0.055f, 0.66f);
+        Vec3 iMid = cursorPoint(innerCenter, right, up, cx, cy, size, 0.23f, 0.515f);
+        Vec3 iRight = cursorPoint(innerCenter, right, up, cx, cy, size, 0.45f, 0.51f);
+        addColorQuad(vertices, iTip, iLeft, iMid, iMid, fillColor);
+        addColorQuad(vertices, iTip, iMid, iRight, iRight, fillColor);
+        addColorQuad(
+            vertices,
+            cursorPoint(innerCenter, right, up, cx, cy, size, 0.167f, 0.484f),
+            cursorPoint(innerCenter, right, up, cx, cy, size, 0.340f, 0.902f),
+            cursorPoint(innerCenter, right, up, cx, cy, size, 0.406f, 0.874f),
+            cursorPoint(innerCenter, right, up, cx, cy, size, 0.233f, 0.456f),
+            fillColor
+        );
+    }
+
+    private static Vec3 cursorPoint(
+        Vec3 planeCenter, Vector3f right, Vector3f up, float cx, float cy, float size, float nx, float ny
+    ) {
+        return localPoint(planeCenter, right, up, cx + nx * size, cy - ny * size);
+    }
+
+    private static void addColorQuad(BufferBuilder vertices, Vec3 p0, Vec3 p1, Vec3 p2, Vec3 p3, int color) {
+        addColorVertex(vertices, p0, color);
+        addColorVertex(vertices, p1, color);
+        addColorVertex(vertices, p2, color);
+        addColorVertex(vertices, p3, color);
     }
 
     private static void drawScreenBorder(
@@ -1876,50 +2777,44 @@ public final class SpatialWorldRenderer {
         GpuBufferSlice dynamicTransform,
         com.mojang.renderpearl.api.textures.GpuTextureView texture,
         com.mojang.renderpearl.api.textures.GpuSampler sampler,
-        GpuBuffer vertexBuffer,
-        int indexCount
+        GpuBufferSlice vertexBufferSlice,
+        int indexCount,
+        boolean shaderActive,
+        RenderPass activePass
     ) {
-        RenderTarget target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
-        var encoder = RenderSystem.getDevice().createCommandEncoder();
-        try (RenderPass pass = encoder.createRenderPass(
-            () -> "spatialweb world screen",
-            target.getColorTextureView(),
-            Optional.empty(),
-            target.getDepthTextureView(),
-            OptionalDouble.empty()
-        )) {
-            pass.setPipeline(RenderSystem.getCompiledPipeline(TEXTURED_TESTED));
-            RenderSystem.bindDefaultUniforms(pass);
-            pass.setUniform("DynamicTransforms", dynamicTransform);
-            pass.setUniform("Sampler0", texture, sampler);
-            var sequentialBuffer = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
-            pass.setIndexBuffer(sequentialBuffer.getBuffer(indexCount), sequentialBuffer.type());
-            pass.setVertexBuffer(0, vertexBuffer.slice());
-            pass.drawIndexed(indexCount, 1, 0, 0, 0);
+        if (activePass != null) {
+            emitTextured(activePass, dynamicTransform, texture, sampler, vertexBufferSlice, indexCount, shaderActive);
         }
+    }
+
+    private static void emitTextured(
+        RenderPass pass,
+        GpuBufferSlice dynamicTransform,
+        com.mojang.renderpearl.api.textures.GpuTextureView texture,
+        com.mojang.renderpearl.api.textures.GpuSampler sampler,
+        GpuBufferSlice vertexBufferSlice,
+        int indexCount,
+        boolean shaderActive
+    ) {
+        pass.setPipeline(RenderSystem.getCompiledPipeline(shaderActive ? TEXTURED_SHADER : TEXTURED_TESTED, pass.activeSubpass()));
+        RenderSystem.bindDefaultUniforms(pass);
+        pass.setUniform("DynamicTransforms", dynamicTransform);
+        pass.setUniform("Sampler0", texture, sampler);
+        var sequentialBuffer = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
+        pass.setIndexBuffer(sequentialBuffer.getBuffer(indexCount), sequentialBuffer.type());
+        pass.setVertexBuffer(0, vertexBufferSlice);
+        pass.drawIndexed(indexCount, 1, 0, 0, 0);
     }
 
     private static void drawBacking(
         GpuBufferSlice dynamicTransform,
-        GpuBuffer vertexBuffer,
-        int indexCount
+        GpuBufferSlice vertexBufferSlice,
+        int indexCount,
+        boolean shaderActive,
+        RenderPass activePass
     ) {
-        RenderTarget target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
-        var encoder = RenderSystem.getDevice().createCommandEncoder();
-        try (RenderPass pass = encoder.createRenderPass(
-            () -> "spatialweb world screen backing",
-            target.getColorTextureView(),
-            Optional.empty(),
-            target.getDepthTextureView(),
-            OptionalDouble.empty()
-        )) {
-            pass.setPipeline(RenderSystem.getCompiledPipeline(BACKING_TESTED));
-            RenderSystem.bindDefaultUniforms(pass);
-            pass.setUniform("DynamicTransforms", dynamicTransform);
-            var sequentialBuffer = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
-            pass.setIndexBuffer(sequentialBuffer.getBuffer(indexCount), sequentialBuffer.type());
-            pass.setVertexBuffer(0, vertexBuffer.slice());
-            pass.drawIndexed(indexCount, 1, 0, 0, 0);
+        if (activePass != null) {
+            emitSolid(activePass, shaderActive ? BACKING_SHADER : BACKING_TESTED, dynamicTransform, vertexBufferSlice, indexCount);
         }
     }
 
@@ -1934,26 +2829,30 @@ public final class SpatialWorldRenderer {
 
     private static void drawColored(
         GpuBufferSlice dynamicTransform,
-        GpuBuffer vertexBuffer,
+        GpuBufferSlice vertexBufferSlice,
+        int indexCount,
+        boolean shaderActive,
+        RenderPass activePass
+    ) {
+        if (activePass != null) {
+            emitSolid(activePass, shaderActive ? COLOR_SHADER : COLOR_TESTED, dynamicTransform, vertexBufferSlice, indexCount);
+        }
+    }
+
+    private static void emitSolid(
+        RenderPass pass,
+        RenderPipeline pipeline,
+        GpuBufferSlice dynamicTransform,
+        GpuBufferSlice vertexBufferSlice,
         int indexCount
     ) {
-        RenderTarget target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
-        var encoder = RenderSystem.getDevice().createCommandEncoder();
-        try (RenderPass pass = encoder.createRenderPass(
-            () -> "spatialweb world screen chrome",
-            target.getColorTextureView(),
-            Optional.empty(),
-            target.getDepthTextureView(),
-            OptionalDouble.empty()
-        )) {
-            pass.setPipeline(RenderSystem.getCompiledPipeline(COLOR_TESTED));
-            RenderSystem.bindDefaultUniforms(pass);
-            pass.setUniform("DynamicTransforms", dynamicTransform);
-            var sequentialBuffer = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
-            pass.setIndexBuffer(sequentialBuffer.getBuffer(indexCount), sequentialBuffer.type());
-            pass.setVertexBuffer(0, vertexBuffer.slice());
-            pass.drawIndexed(indexCount, 1, 0, 0, 0);
-        }
+        pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline, pass.activeSubpass()));
+        RenderSystem.bindDefaultUniforms(pass);
+        pass.setUniform("DynamicTransforms", dynamicTransform);
+        var sequentialBuffer = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
+        pass.setIndexBuffer(sequentialBuffer.getBuffer(indexCount), sequentialBuffer.type());
+        pass.setVertexBuffer(0, vertexBufferSlice);
+        pass.drawIndexed(indexCount, 1, 0, 0, 0);
     }
 
 }

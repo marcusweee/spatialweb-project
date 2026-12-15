@@ -14,6 +14,19 @@ public class MouseHandlerMixin {
     @Shadow
     private boolean mouseGrabbed;
 
+    @Shadow
+    private double accumulatedDX;
+
+    @Shadow
+    private double accumulatedDY;
+
+    @Inject(method = "turnPlayer", at = @At("HEAD"), cancellable = true)
+    private void onTurnPlayer(double movementTime, CallbackInfo ci) {
+        if (this.mouseGrabbed && SpatialManager.handleMouseTurn(this.accumulatedDX, this.accumulatedDY)) {
+            ci.cancel();
+        }
+    }
+
     @Inject(method = "onButton", at = @At("HEAD"), cancellable = true)
     private void onMouseButton(long handle, MouseButtonInfo rawButtonInfo, int action, CallbackInfo ci) {
         if (this.mouseGrabbed) {

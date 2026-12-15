@@ -1,7 +1,9 @@
 package com.example.spatialweb.network;
 
+import com.example.spatialweb.SpatialCallManager;
 import com.example.spatialweb.SpatialManager;
 import com.example.spatialweb.SpatialScreen;
+import com.example.spatialweb.SpatialStreamManager;
 import com.example.spatialweb.SpatialVoiceMicBridge;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
@@ -24,10 +26,34 @@ public class SpatialClientNetworking {
             client.execute(() -> handleS2C(payload, client));
         });
 
+        ClientPlayNetworking.registerGlobalReceiver(SpatialStreamS2CPayload.TYPE, (payload, context) -> {
+            byte kind = payload.kind();
+            if (kind == SpatialStreamC2SPayload.KIND_CALL_VIDEO_JPEG
+                || kind == SpatialStreamC2SPayload.KIND_CALL_AUDIO_PCM
+                || kind == SpatialStreamC2SPayload.KIND_CALL_AUDIO_OPUS) {
+                SpatialCallManager.onCallStreamPacket(payload.screenId(), kind, payload.data());
+            } else {
+                SpatialStreamManager.onRelayPacket(payload.screenId(), kind, payload.data());
+            }
+        });
+
+        ClientPlayNetworking.registerGlobalReceiver(SpatialCallS2CPayload.TYPE, (payload, context) -> {
+            Minecraft client = context.client();
+            client.execute(() -> SpatialCallManager.onServerCallState(
+                payload.featureEnabled(),
+                payload.serverVoicechatAvailable(),
+                payload.screens(),
+                payload.pendingRequests()
+            ));
+        });
+
         ServerboundPlayChannelEvents.REGISTER.register((handler, sender, client, channels) -> {
-            if (channels.contains(SpatialC2SPayload.TYPE.id())) {
+            if (channels.contains(SpatialC2SPayload.TYPE.id()) || channels.contains(SpatialCallC2SPayload.TYPE.id())) {
                 serverAvailable = true;
-                client.execute(SpatialClientNetworking::sendRequestSync);
+                client.execute(() -> {
+                    SpatialClientNetworking.sendRequestSync();
+                    SpatialClientNetworking.sendRequestCallDirectory();
+                });
                 System.out.println("[SpatialWeb Client] Detected SpatialWeb server support! Sent initial sync request.");
             }
         });
@@ -55,6 +81,7 @@ public class SpatialClientNetworking {
     public static void resetClientState() {
         serverAvailable = false;
         clientOp = false;
+        SpatialCallManager.cleanupAll();
     }
 
     private static void handleS2C(SpatialS2CPayload payload, Minecraft client) {
@@ -357,5 +384,75 @@ public class SpatialClientNetworking {
             0, 0, 0
         );
         ClientPlayNetworking.send(payload);
+    }
+
+    public static void sendStreamRelay(UUID screenId, byte kind, byte[] data) {
+        if (screenId == null || data == null || data.length == 0) return;
+        if (!ClientPlayNetworking.canSend(SpatialStreamC2SPayload.TYPE)) return;
+        ClientPlayNetworking.send(new SpatialStreamC2SPayload(screenId, kind, data));
+    }
+
+    public static void sendSetCallFeatureEnabled(boolean enabled) {
+        if (!ClientPlayNetworking.canSend(SpatialCallC2SPayload.TYPE)) return;
+        ClientPlayNetworking.send(new SpatialCallC2SPayload(
+            SpatialCallC2SPayload.Action.SET_FEATURE_ENABLED, null, null, enabled, false
+        ));
+    }
+
+    public static void sendStartOrJoinCall(UUID sourceScreenId, UUID targetScreenId) {
+        if (sourceScreenId == null || targetScreenId == null) return;
+        if (!ClientPlayNetworking.canSend(SpatialCallC2SPayload.TYPE)) return;
+        ClientPlayNetworking.send(new SpatialCallC2SPayload(
+            SpatialCallC2SPayload.Action.START_OR_JOIN_CALL, sourceScreenId, targetScreenId, false, false
+        ));
+    }
+
+    public static void sendAcceptCall(UUID targetScreenId) {
+        if (targetScreenId == null || !ClientPlayNetworking.canSend(SpatialCallC2SPayload.TYPE)) return;
+        ClientPlayNetworking.send(new SpatialCallC2SPayload(
+            SpatialCallC2SPayload.Action.ACCEPT_CALL, targetScreenId, null, false, false
+        ));
+    }
+
+    public static void sendDeclineCall(UUID targetScreenId) {
+        if (targetScreenId == null || !ClientPlayNetworking.canSend(SpatialCallC2SPayload.TYPE)) return;
+        ClientPlayNetworking.send(new SpatialCallC2SPayload(
+            SpatialCallC2SPayload.Action.DECLINE_CALL, targetScreenId, null, false, false
+        ));
+    }
+
+    public static void sendCancelCall(UUID callerScreenId) {
+        if (callerScreenId == null || !ClientPlayNetworking.canSend(SpatialCallC2SPayload.TYPE)) return;
+        ClientPlayNetworking.send(new SpatialCallC2SPayload(
+            SpatialCallC2SPayload.Action.CANCEL_CALL, callerScreenId, null, false, false
+        ));
+    }
+
+    public static void sendLeaveCall(UUID sourceScreenId) {
+        if (sourceScreenId == null || !ClientPlayNetworking.canSend(SpatialCallC2SPayload.TYPE)) return;
+        ClientPlayNetworking.send(new SpatialCallC2SPayload(
+            SpatialCallC2SPayload.Action.LEAVE_CALL, sourceScreenId, null, false, false
+        ));
+    }
+
+    public static void sendSetCallMedia(UUID sourceScreenId, boolean camEnabled, boolean micEnabled) {
+        if (sourceScreenId == null || !ClientPlayNetworking.canSend(SpatialCallC2SPayload.TYPE)) return;
+        ClientPlayNetworking.send(new SpatialCallC2SPayload(
+            SpatialCallC2SPayload.Action.SET_CALL_MEDIA, sourceScreenId, null, camEnabled, micEnabled
+        ));
+    }
+
+    public static void sendRequestCallDirectory() {
+        if (!ClientPlayNetworking.canSend(SpatialCallC2SPayload.TYPE)) return;
+        ClientPlayNetworking.send(new SpatialCallC2SPayload(
+            SpatialCallC2SPayload.Action.REQUEST_DIRECTORY, null, null, false, false
+        ));
+    }
+
+    public static void sendSetCallQuality(UUID sourceScreenId, int camResOrdinal, int camFpsOrdinal) {
+        if (sourceScreenId == null || !ClientPlayNetworking.canSend(SpatialCallC2SPayload.TYPE)) return;
+        ClientPlayNetworking.send(new SpatialCallC2SPayload(
+            SpatialCallC2SPayload.Action.SET_CALL_QUALITY, sourceScreenId, null, false, false, camResOrdinal, camFpsOrdinal
+        ));
     }
 }

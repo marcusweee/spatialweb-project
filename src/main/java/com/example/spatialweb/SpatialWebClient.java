@@ -55,10 +55,12 @@ public class SpatialWebClient implements ClientModInitializer {
             SpatialSessionManager.onJoin(client);
         });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            SpatialManager.flushAudioPrefsIfDirty();
             SpatialClientNetworking.resetClientState();
             SpatialSessionManager.onDisconnect(client);
         });
         ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
+            SpatialManager.flushAudioPrefsIfDirty();
             SpatialSessionManager.onClientStopping(client);
         });
 

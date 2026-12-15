@@ -12,16 +12,16 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 public class MinecraftMixin {
     @Inject(method = "startAttack", at = @At("HEAD"), cancellable = true)
     private void cancelAttackOnScreen(CallbackInfoReturnable<Boolean> cir) {
-        if (SpatialManager.currentHit != null) cir.setReturnValue(false);
+        if (SpatialManager.currentHit != null || SpatialManager.isMouseTurnLocked()) cir.setReturnValue(false);
     }
 
     @Inject(method = "startUseItem", at = @At("HEAD"), cancellable = true)
     private void cancelUseOnScreen(CallbackInfo ci) {
-        if (SpatialManager.currentHit != null) ci.cancel();
+        if (SpatialManager.currentHit != null || SpatialManager.isMouseTurnLocked()) ci.cancel();
     }
 
     @Inject(method = "continueAttack", at = @At("HEAD"), cancellable = true)
     private void cancelMiningOnScreen(CallbackInfo ci) {
-        if (SpatialManager.currentHit != null) ci.cancel();
+        if (SpatialManager.currentHit != null || SpatialManager.isMouseTurnLocked()) ci.cancel();
     }
 }

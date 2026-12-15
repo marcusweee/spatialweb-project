@@ -1,5 +1,5 @@
 plugins {
-    id 'net.fabricmc.fabric-loom' version '1.18.2'
+    id 'net.fabricmc.fabric-loom' version '1.20.2'
     id 'maven-publish'
 }
 
@@ -27,21 +27,31 @@ dependencies {
     minecraft "com.mojang:minecraft:${project.minecraft_version}"
     implementation "net.fabricmc:fabric-loader:${project.loader_version}"
     implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
-    implementation files("libs/mcef-modern-0.3.3+mc26.3.jcef146.0.10.jar")
-    compileOnly files("libs/jcef-api-jcef-d3de827+cef-146.0.10+g8219561+chromium-146.0.7680.179.jar", "libs/jcefmaven-146.0.10.jar")
+    implementation files("libs/mcef-modern-0.3.3+mc26.3.jcef152.0.6.jar")
+    compileOnly files("libs/jcef-api-jcef-17e805a+cef-152.0.6+g708dc14+chromium-152.0.7977.83.jar", "libs/jcefmaven-152.0.6.jar")
     compileOnly "de.maxhenkel.voicechat:voicechat-api:2.5.0"
 }
 
 processResources {
     inputs.property "version", project.version
+    inputs.property "mcef_modern_version", project.mcef_modern_version
     filesMatching("fabric.mod.json") {
-        expand "version": inputs.properties.version
+        expand(
+            "version": inputs.properties.version,
+            "mcef_modern_version": inputs.properties.mcef_modern_version
+        )
+    }
+}
+
+tasks.named("jar") {
+    from(file("libs/mcef-modern-${project.mcef_modern_version}.jar")) {
+        into "META-INF/jars"
     }
 }
 
 tasks.register("extractNestedJcef") {
     doLast {
-        def mcefJar = file("libs/mcef-modern-0.3.3+mc26.3.jcef146.0.10.jar")
+        def mcefJar = file("libs/mcef-modern-0.3.3+mc26.3.jcef152.0.6.jar")
         if (mcefJar.exists()) {
             copy {
                 from zipTree(mcefJar).matching { include "META-INF/jars/*.jar" }
@@ -68,22 +78,31 @@ java {
 }
 
 def prismModsDirs = [
-    file("C:/Users/marcu/AppData/Roaming/PrismLauncher/instances/Test Raw/minecraft/mods"),
-    file("C:/Users/marcu/AppData/Roaming/PrismLauncher/instances/Test Raw2/minecraft/mods")
+    file("C:/Users/marcu/AppData/Roaming/PrismLauncher/instances/optimal 26.4/minecraft/mods"),
+    file("C:/Users/marcu/AppData/Roaming/PrismLauncher/instances/optimal 26.42/minecraft/mods")
 ]
 
 tasks.register("deployToMods") {
     dependsOn tasks.named("jar")
     doLast {
         def builtJar = tasks.named("jar").get().archiveFile.get().asFile
+        def targets = [
+            [prefix: "spatialweb-", jar: builtJar]
+        ]
         prismModsDirs.each { dir ->
             if (dir.exists()) {
-                copy {
-                    from builtJar
-                    into dir
+                targets.each { t ->
+                    if (t.jar.exists()) {
+                        copy {
+                            from t.jar
+                            into dir
+                        }
+                    }
                 }
                 dir.listFiles()?.each { File f ->
-                    if (f.name.startsWith("spatialweb-") && f.name.endsWith(".jar") && f.name != builtJar.name) {
+                    def isOldSpatial = f.name.startsWith("spatialweb-") && f.name.endsWith(".jar") && f.name != builtJar.name
+                    def isSeparateMcef = f.name.startsWith("mcef-modern-") && f.name.endsWith(".jar")
+                    if (isOldSpatial || isSeparateMcef) {
                         if (!f.delete()) {
                             // If locked by running Minecraft on Windows, delete as soon as unlocked
                             def lockedPath = f.absolutePath.replace("'", "''")

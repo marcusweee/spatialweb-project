@@ -18,7 +18,7 @@ import java.util.Locale;
 
 public final class SpatialBrowserKeyBridge {
     public static final String CHROME_USER_AGENT =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
     private static final java.util.concurrent.atomic.AtomicLong LAST_RENDER_CRASH_MS = new java.util.concurrent.atomic.AtomicLong(0L);
     private static final java.util.concurrent.atomic.AtomicInteger RENDER_CRASH_BURST = new java.util.concurrent.atomic.AtomicInteger(0);
 
@@ -30,6 +30,8 @@ public final class SpatialBrowserKeyBridge {
     private static volatile Method getMainFrameMethod;
     private static volatile Method executeJsMethod;
     private static volatile Method browserExecuteJsMethod;
+    private static volatile Method frameIsValidMethod;
+    private static volatile Method setWindowlessFpsMethod;
     private static volatile boolean cefAppConfigured = false;
     private static volatile boolean displayHandlerRegistered = false;
 
@@ -38,6 +40,41 @@ public final class SpatialBrowserKeyBridge {
 
     private static final String FOCUS_TRACKER_JS = """
         (() => {
+          if (!window.__spatialEmit) {
+            const origConsoleDebug = (window.console && typeof window.console.debug === 'function')
+              ? window.console.debug.bind(window.console)
+              : null;
+            window.__spatialEmit = (msg) => {
+              try { if (origConsoleDebug) origConsoleDebug(msg); } catch (e) {}
+              try {
+                if (window.console && typeof window.console.debug === 'function' && window.console.debug !== origConsoleDebug) {
+                  window.console.debug(msg);
+                }
+              } catch (e) {}
+              try {
+                if (window !== window.top && window.top && typeof window.top.postMessage === 'function') {
+                  window.top.postMessage({ __spatialBridgeUp: msg }, '*');
+                }
+              } catch (e) {}
+              if (window === window.top && typeof msg === 'string' && msg.startsWith('__SPATIAL_POINTER_LOCK__:')) {
+                try {
+                  const curTitle = document.title || '';
+                  if (!curTitle.startsWith('__SPATIAL_BRIDGE__:')) {
+                    window.__spatialSavedTitle = curTitle;
+                  }
+                  window.__spatialBridgeSeq = (window.__spatialBridgeSeq || 0) + 1;
+                  document.title = '__SPATIAL_BRIDGE__:' + msg + '|' + window.__spatialBridgeSeq;
+                  setTimeout(() => {
+                    try {
+                      if (document.title && document.title.startsWith('__SPATIAL_BRIDGE__:')) {
+                        document.title = window.__spatialSavedTitle || '';
+                      }
+                    } catch (e) {}
+                  }, 60);
+                } catch (e) {}
+              }
+            };
+          }
           if (!window.__spatialCheckFocus) {
             const isEditable = (el) => {
               while (el && el.shadowRoot && el.shadowRoot.activeElement) {
@@ -67,7 +104,7 @@ public final class SpatialBrowserKeyBridge {
               const focused = isEditable(document.activeElement);
               if (!force && window.__spatialLastFocusState === focused) return;
               window.__spatialLastFocusState = focused;
-              console.debug(focused ? '__SPATIAL_INPUT_FOCUS__:1' : '__SPATIAL_INPUT_FOCUS__:0');
+              window.__spatialEmit(focused ? '__SPATIAL_INPUT_FOCUS__:1' : '__SPATIAL_INPUT_FOCUS__:0');
             };
             const deferCheck = () => setTimeout(() => window.__spatialCheckFocus(false), 0);
             window.addEventListener('focusin', deferCheck, true);
@@ -97,6 +134,41 @@ public final class SpatialBrowserKeyBridge {
     private static final String STREAMING_COMPAT_JS = """
         (() => {
           if (window.location && window.location.protocol === 'about:') return;
+          if (!window.__spatialEmit) {
+            const origConsoleDebug = (window.console && typeof window.console.debug === 'function')
+              ? window.console.debug.bind(window.console)
+              : null;
+            window.__spatialEmit = (msg) => {
+              try { if (origConsoleDebug) origConsoleDebug(msg); } catch (e) {}
+              try {
+                if (window.console && typeof window.console.debug === 'function' && window.console.debug !== origConsoleDebug) {
+                  window.console.debug(msg);
+                }
+              } catch (e) {}
+              try {
+                if (window !== window.top && window.top && typeof window.top.postMessage === 'function') {
+                  window.top.postMessage({ __spatialBridgeUp: msg }, '*');
+                }
+              } catch (e) {}
+              if (window === window.top && typeof msg === 'string' && msg.startsWith('__SPATIAL_POINTER_LOCK__:')) {
+                try {
+                  const curTitle = document.title || '';
+                  if (!curTitle.startsWith('__SPATIAL_BRIDGE__:')) {
+                    window.__spatialSavedTitle = curTitle;
+                  }
+                  window.__spatialBridgeSeq = (window.__spatialBridgeSeq || 0) + 1;
+                  document.title = '__SPATIAL_BRIDGE__:' + msg + '|' + window.__spatialBridgeSeq;
+                  setTimeout(() => {
+                    try {
+                      if (document.title && document.title.startsWith('__SPATIAL_BRIDGE__:')) {
+                        document.title = window.__spatialSavedTitle || '';
+                      }
+                    } catch (e) {}
+                  }, 60);
+                } catch (e) {}
+              }
+            };
+          }
           if (window.__spatialStreamingCompat) return;
           window.__spatialStreamingCompat = true;
 
@@ -110,8 +182,8 @@ public final class SpatialBrowserKeyBridge {
                 const origUad = navigator.userAgentData;
                 const patchedBrands = [
                   { brand: 'Not(A:Brand', version: '8' },
-                  { brand: 'Chromium', version: '146' },
-                  { brand: 'Google Chrome', version: '146' }
+                  { brand: 'Chromium', version: '152' },
+                  { brand: 'Google Chrome', version: '152' }
                 ];
                 const fakeUad = {
                   brands: patchedBrands,
@@ -155,177 +227,703 @@ public final class SpatialBrowserKeyBridge {
             };
           } catch (e) {}
 
-          // 1. YouTube & Web Video Instant Ad Fast-Forward & Skip + Home Hover Preview Crash Guard
-          const installYtHoverPreviewGuard = () => {
-            try {
-              if (!window.location || !window.location.hostname || !window.location.hostname.includes('youtube.com')) return;
-              if (document.getElementById('__spatial_yt_preview_guard')) return;
-              const root = document.head || document.documentElement;
-              if (!root) return;
-              const st = document.createElement('style');
-              st.id = '__spatial_yt_preview_guard';
-              st.textContent = 'ytd-video-preview, #video-preview, ytd-thumbnail-overlay-inline-playback-renderer { display: none !important; pointer-events: none !important; }';
-              root.appendChild(st);
-            } catch (e) {}
-          };
-          installYtHoverPreviewGuard();
-
-          // Hard block of YouTube inline hover playback (home feed / search results thumbnails).
-          // Hovering a thumbnail spins up a second, muted inline player which crashes the CEF renderer.
+          // 1. Pointer Lock API Shim, movementX/Y Deltas & Canvas Game Focus Support
           try {
-            if (window.location && window.location.hostname && window.location.hostname.includes('youtube.com') && !window.__spatialYtInlineBlock) {
-              window.__spatialYtInlineBlock = true;
-              const PREVIEW_SEL = 'ytd-video-preview, #video-preview, #inline-preview-player, ytd-thumbnail, a#thumbnail, ytd-rich-grid-media, ytd-rich-item-renderer, ytd-video-renderer, ytd-compact-video-renderer, ytd-grid-video-renderer, ytd-playlist-renderer, yt-lockup-view-model, ytm-shorts-lockup-view-model, ytd-reel-item-renderer';
-              const isInWatchPlayer = (el) => {
-                try { return !!(el && el.closest && el.closest('#movie_player, #shorts-player, ytd-shorts')); } catch (e) { return false; }
-              };
-              const isPreviewTarget = (t) => {
+            if (!window.__spatialPointerLockInstalled) {
+              window.__spatialPointerLockInstalled = true;
+              window.__spatialPointerLockEl = null;
+              window.__spatialLastPointerX = null;
+              window.__spatialLastPointerY = null;
+              window.__spatialLastMouseX = null;
+              window.__spatialLastMouseY = null;
+              window.__spatialMouseButtons = 0;
+              window.__spatialLastCursorHidden = false;
+
+              const defineLockGetter = (prop) => {
+                const origProtoDesc = Object.getOwnPropertyDescriptor(Document.prototype, prop);
+                const origDocDesc = Object.getOwnPropertyDescriptor(document, prop);
+                const origGet = (origDocDesc && origDocDesc.get) || (origProtoDesc && origProtoDesc.get);
+                const getter = function() {
+                  if (window.__spatialPointerLockEl) return window.__spatialPointerLockEl;
+                  if (origGet) {
+                    try { return origGet.call(this); } catch (e) {}
+                  }
+                  return null;
+                };
                 try {
-                  if (!t || t.nodeType !== 1 || !t.closest) return false;
-                  if (isInWatchPlayer(t)) return false;
-                  return !!t.closest(PREVIEW_SEL);
-                } catch (e) { return false; }
+                  Object.defineProperty(Document.prototype, prop, { configurable: true, get: getter });
+                } catch (e) {}
+                try {
+                  Object.defineProperty(document, prop, { configurable: true, get: getter });
+                } catch (e) {}
               };
-              const hoverTypes = ['mouseover', 'mouseenter', 'mousemove', 'mouseout', 'mouseleave', 'pointerover', 'pointerenter', 'pointermove', 'pointerout', 'pointerleave'];
-              for (const type of hoverTypes) {
-                window.addEventListener(type, (ev) => {
-                  if (isPreviewTarget(ev.target)) {
+              defineLockGetter('pointerLockElement');
+              defineLockGetter('mozPointerLockElement');
+              defineLockGetter('webkitPointerLockElement');
+              defineLockGetter('msPointerLockElement');
+
+              const reqLock = function() {
+                try {
+                  const target = this || document.body || document.documentElement;
+                  window.__spatialPointerLockEl = target;
+                  if (target && typeof target.focus === 'function') {
+                    try {
+                      if (typeof target.tabIndex === 'number' && target.tabIndex < 0) target.tabIndex = 0;
+                      target.focus({ preventScroll: true });
+                    } catch (e) {}
+                  }
+                  window.__spatialLastPointerX = null;
+                  window.__spatialLastPointerY = null;
+                  window.__spatialLastMouseX = null;
+                  window.__spatialLastMouseY = null;
+                  window.__spatialEmit('__SPATIAL_POINTER_LOCK__:1');
+                } catch (e) {}
+                return new Promise((resolve) => {
+                  setTimeout(() => {
+                    try {
+                      document.dispatchEvent(new Event('pointerlockchange', { bubbles: true }));
+                    } catch (e) {}
+                    resolve();
+                  }, 0);
+                });
+              };
+              try {
+                Element.prototype.requestPointerLock = reqLock;
+                Element.prototype.mozRequestPointerLock = reqLock;
+                Element.prototype.webkitRequestPointerLock = reqLock;
+              } catch (e) {}
+
+              const exitLock = function() {
+                try {
+                  if (window.__spatialPointerLockEl) {
+                    window.__spatialPointerLockEl = null;
+                    window.__spatialEmit('__SPATIAL_POINTER_LOCK__:0');
+                    setTimeout(() => {
+                      try {
+                        document.dispatchEvent(new Event('pointerlockchange', { bubbles: true }));
+                      } catch (e) {}
+                    }, 0);
+                  }
+                } catch (e) {}
+              };
+              try {
+                Document.prototype.exitPointerLock = exitLock;
+                Document.prototype.mozExitPointerLock = exitLock;
+                Document.prototype.webkitExitPointerLock = exitLock;
+              } catch (e) {}
+
+              window.__spatialForceExitPointerLock = () => {
+                exitLock();
+                try {
+                  const fr = window.frames;
+                  for (let i = 0; i < fr.length; i++) {
+                    try { fr[i].postMessage({ __spatialExitPointerLockRelay: true }, '*'); } catch (e) {}
+                  }
+                } catch (e) {}
+              };
+
+              window.__spatialSyncPointerLock = () => {
+                try {
+                  if (window.__spatialPointerLockEl && window.__spatialEmit) {
+                    window.__spatialEmit('__SPATIAL_POINTER_LOCK__:1');
+                  }
+                } catch (e) {}
+                try {
+                  const fr = window.frames;
+                  for (let i = 0; i < fr.length; i++) {
+                    try { fr[i].postMessage({ __spatialSyncPointerLockRelay: true }, '*'); } catch (e) {}
+                  }
+                } catch (e) {}
+              };
+
+              const eventDeltas = new WeakMap();
+              const defineDeltaGetter = (prop, axis) => {
+                try {
+                  const origDesc = Object.getOwnPropertyDescriptor(MouseEvent.prototype, prop);
+                  Object.defineProperty(MouseEvent.prototype, prop, {
+                    configurable: true,
+                    get() {
+                      const d = eventDeltas.get(this);
+                      if (d) return axis === 'x' ? d.x : d.y;
+                      if (origDesc && origDesc.get) {
+                        try { return origDesc.get.call(this); } catch (e) {}
+                      }
+                      return 0;
+                    }
+                  });
+                } catch (e) {}
+              };
+              defineDeltaGetter('movementX', 'x');
+              defineDeltaGetter('mozMovementX', 'x');
+              defineDeltaGetter('webkitMovementX', 'x');
+              defineDeltaGetter('movementY', 'y');
+              defineDeltaGetter('mozMovementY', 'y');
+              defineDeltaGetter('webkitMovementY', 'y');
+
+              const attachMovementDelta = (ev, dx, dy) => {
+                try {
+                  eventDeltas.set(ev, { x: dx, y: dy });
+                  if (ev.movementX !== dx || ev.movementY !== dy) {
+                    Object.defineProperty(ev, 'movementX', { get: () => dx, configurable: true });
+                    Object.defineProperty(ev, 'movementY', { get: () => dy, configurable: true });
+                    Object.defineProperty(ev, 'mozMovementX', { get: () => dx, configurable: true });
+                    Object.defineProperty(ev, 'mozMovementY', { get: () => dy, configurable: true });
+                    Object.defineProperty(ev, 'webkitMovementX', { get: () => dx, configurable: true });
+                    Object.defineProperty(ev, 'webkitMovementY', { get: () => dy, configurable: true });
+                  }
+                } catch (e) {}
+              };
+
+              window.__spatialInjectMouseDelta = (dx, dy, cx, cy) => {
+                try {
+                  const target = window.__spatialPointerLockEl
+                    || (typeof document.elementFromPoint === 'function' ? document.elementFromPoint(cx, cy) : null)
+                    || document.body
+                    || document.documentElement
+                    || document;
+                  const btns = window.__spatialMouseButtons || 0;
+                  if (typeof PointerEvent === 'function') {
+                    const pe = new PointerEvent('pointermove', {
+                      bubbles: true,
+                      cancelable: true,
+                      view: window,
+                      clientX: cx,
+                      clientY: cy,
+                      screenX: cx,
+                      screenY: cy,
+                      movementX: dx,
+                      movementY: dy,
+                      buttons: btns,
+                      pointerId: 1,
+                      pointerType: 'mouse',
+                      isPrimary: true
+                    });
+                    pe.__spatialSynthetic = true;
+                    attachMovementDelta(pe, dx, dy);
+                    target.dispatchEvent(pe);
+                  }
+                  const me = new MouseEvent('mousemove', {
+                    bubbles: true,
+                    cancelable: true,
+                    view: window,
+                    clientX: cx,
+                    clientY: cy,
+                    screenX: cx,
+                    screenY: cy,
+                    movementX: dx,
+                    movementY: dy,
+                    buttons: btns
+                  });
+                  me.__spatialSynthetic = true;
+                  attachMovementDelta(me, dx, dy);
+                  target.dispatchEvent(me);
+                } catch (e) {}
+                try {
+                  const fr = window.frames;
+                  for (let i = 0; i < fr.length; i++) {
+                    try { fr[i].postMessage({ __spatialMouseDeltaRelay: [dx, dy, cx, cy] }, '*'); } catch (e) {}
+                  }
+                } catch (e) {}
+              };
+
+              window.addEventListener('message', (e) => {
+                const d = e && e.data;
+                if (!d || typeof d !== 'object') return;
+                if (Array.isArray(d.__spatialMouseDeltaRelay) && window.__spatialInjectMouseDelta) {
+                  const arr = d.__spatialMouseDeltaRelay;
+                  window.__spatialInjectMouseDelta(arr[0], arr[1], arr[2], arr[3]);
+                } else if (d.__spatialExitPointerLockRelay && window.__spatialForceExitPointerLock) {
+                  window.__spatialForceExitPointerLock();
+                } else if (d.__spatialSyncPointerLockRelay && window.__spatialSyncPointerLock) {
+                  window.__spatialSyncPointerLock();
+                } else if (typeof d.__spatialBridgeUp === 'string' && window.__spatialEmit) {
+                  window.__spatialEmit(d.__spatialBridgeUp);
+                }
+              });
+
+              const ensureMmfKbPolyfill = () => {
+                if (window.__spatialMmfKbInstalled) return;
+                window.__spatialMmfKbInstalled = true;
+                try {
+                  if (!Object.prototype.hasOwnProperty.call(Object.prototype, 'KB')) {
+                    Object.defineProperty(Object.prototype, 'KB', {
+                      configurable: true,
+                      enumerable: false,
+                      get() {
+                        try { return this && typeof this.ai === 'number' && this.vc ? this.ai : undefined; } catch (e) { return undefined; }
+                      },
+                      set(v) {
+                        Object.defineProperty(this, 'KB', { value: v, writable: true, enumerable: true, configurable: true });
+                      }
+                    });
+                  }
+                } catch (e) {}
+              };
+
+              const remapMmfCanvasEvent = (ev) => {
+                try {
+                  if (!ev || ev.__spatialMmfMapped || !ev.target || ev.target.id !== 'MMFCanvas') return;
+                  ev.__spatialMmfMapped = true;
+                  ensureMmfKbPolyfill();
+                  const mmf = ev.target;
+                  const app = mmf.Hc;
+                  if (app) {
+                    app.hasFocus = true;
+                  }
+                  if (!app || app.dc !== 1 || app.ec !== 1 || !mmf.width || !mmf.height || !mmf.getBoundingClientRect) return;
+                  const rect = mmf.getBoundingClientRect();
+                  if (rect.width <= 20 || rect.height <= 20) return;
+                  if (Math.abs(rect.width - mmf.width) <= 2 && Math.abs(rect.height - mmf.height) <= 2) return;
+                  const mappedX = Math.round((mmf.offsetLeft || 0) + ((ev.clientX - rect.left) / rect.width) * mmf.width);
+                  const mappedY = Math.round((mmf.offsetTop || 0) + ((ev.clientY - rect.top) / rect.height) * mmf.height);
+                  Object.defineProperty(ev, 'pageX', { get: () => mappedX, configurable: true });
+                  Object.defineProperty(ev, 'pageY', { get: () => mappedY, configurable: true });
+                } catch (e) {}
+              };
+
+              let lastCursorStyleCheckMs = 0;
+              const syncCursorHidden = (ev) => {
+                const nowMs = Date.now();
+                if (nowMs - lastCursorStyleCheckMs < 100) return;
+                lastCursorStyleCheckMs = nowMs;
+                try {
+                  let el = ev && ev.target && ev.target.nodeType === 1 ? ev.target : null;
+                  if (!el && document.elementFromPoint && ev && typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
+                    el = document.elementFromPoint(ev.clientX, ev.clientY);
+                  }
+                  let hidden = false;
+                  if (el && window.getComputedStyle) {
+                    const c = window.getComputedStyle(el).cursor;
+                    if (c === 'none') {
+                      hidden = true;
+                    } else if ((!c || c === 'auto') && document.body) {
+                      const bc = window.getComputedStyle(document.body).cursor;
+                      if (bc === 'none') hidden = true;
+                    }
+                  }
+                  if (hidden !== !!window.__spatialLastCursorHidden) {
+                    window.__spatialLastCursorHidden = hidden;
+                    window.__spatialEmit('__SPATIAL_CURSOR_HIDDEN__:' + (hidden ? '1' : '0'));
+                  }
+                } catch (e) {}
+              };
+
+              const updateMoveDelta = (ev) => {
+                if (!ev || ev.__spatialSynthetic) return;
+                const locked = !!window.__spatialPointerLockEl;
+                if (!locked) {
+                  remapMmfCanvasEvent(ev);
+                  syncCursorHidden(ev);
+                }
+                if (typeof ev.clientX !== 'number' || typeof ev.clientY !== 'number') return;
+                const isPtr = ev.type === 'pointermove';
+                const lastXKey = isPtr ? '__spatialLastPointerX' : '__spatialLastMouseX';
+                const lastYKey = isPtr ? '__spatialLastPointerY' : '__spatialLastMouseY';
+                const lastX = window[lastXKey];
+                const lastY = window[lastYKey];
+                if (lastX === null || lastY === null || typeof lastX !== 'number' || typeof lastY !== 'number') {
+                  window[lastXKey] = ev.clientX;
+                  window[lastYKey] = ev.clientY;
+                  attachMovementDelta(ev, 0, 0);
+                  return;
+                }
+                const dx = ev.clientX - lastX;
+                const dy = ev.clientY - lastY;
+                if (locked) {
+                  const centerX = Math.floor((window.innerWidth || 1080) / 2);
+                  const centerY = Math.floor((window.innerHeight || 607) / 2);
+                  const isCenterWarp = Math.abs(ev.clientX - centerX) <= 4
+                    && Math.abs(ev.clientY - centerY) <= 4
+                    && (Math.abs(dx) > 30 || Math.abs(dy) > 25);
+                  const isLargeWarpJump = Math.abs(dx) > 150 || Math.abs(dy) > 115;
+                  if (isCenterWarp || isLargeWarpJump) {
+                    window[lastXKey] = ev.clientX;
+                    window[lastYKey] = ev.clientY;
+                    attachMovementDelta(ev, 0, 0);
                     ev.stopImmediatePropagation();
+                    return;
+                  }
+                }
+                attachMovementDelta(ev, dx, dy);
+                window[lastXKey] = ev.clientX;
+                window[lastYKey] = ev.clientY;
+              };
+              window.addEventListener('pointermove', updateMoveDelta, true);
+              window.addEventListener('mousemove', updateMoveDelta, true);
+
+              try {
+                const origHasFocus = Document.prototype.hasFocus;
+                Document.prototype.hasFocus = function() {
+                  if (window.__spatialPointerLockEl) return true;
+                  return origHasFocus ? origHasFocus.call(this) : true;
+                };
+              } catch (e) {}
+
+              const keyCodeOverrides = new WeakMap();
+              try {
+                const origCodeDesc = Object.getOwnPropertyDescriptor(KeyboardEvent.prototype, 'code');
+                Object.defineProperty(KeyboardEvent.prototype, 'code', {
+                  configurable: true,
+                  get() {
+                    const ov = keyCodeOverrides.get(this);
+                    if (ov) return ov;
+                    if (origCodeDesc && origCodeDesc.get) {
+                      try { return origCodeDesc.get.call(this); } catch (e) {}
+                    }
+                    return '';
+                  }
+                });
+              } catch (e) {}
+
+              const inferW3cCode = (kc, loc) => {
+                if (kc >= 65 && kc <= 90) return 'Key' + String.fromCharCode(kc);
+                if (kc >= 48 && kc <= 57) return 'Digit' + String.fromCharCode(kc);
+                if (kc >= 96 && kc <= 105) return 'Numpad' + (kc - 96);
+                if (kc >= 112 && kc <= 123) return 'F' + (kc - 111);
+                switch (kc) {
+                  case 8: return 'Backspace';
+                  case 9: return 'Tab';
+                  case 13: return loc === 3 ? 'NumpadEnter' : 'Enter';
+                  case 16: return loc === 2 ? 'ShiftRight' : 'ShiftLeft';
+                  case 17: return loc === 2 ? 'ControlRight' : 'ControlLeft';
+                  case 18: return loc === 2 ? 'AltRight' : 'AltLeft';
+                  case 20: return 'CapsLock';
+                  case 27: return 'Escape';
+                  case 32: return 'Space';
+                  case 33: return 'PageUp';
+                  case 34: return 'PageDown';
+                  case 35: return 'End';
+                  case 36: return 'Home';
+                  case 37: return 'ArrowLeft';
+                  case 38: return 'ArrowUp';
+                  case 39: return 'ArrowRight';
+                  case 40: return 'ArrowDown';
+                  case 45: return 'Insert';
+                  case 46: return 'Delete';
+                  case 186: return 'Semicolon';
+                  case 187: return 'Equal';
+                  case 188: return 'Comma';
+                  case 189: return 'Minus';
+                  case 190: return 'Period';
+                  case 191: return 'Slash';
+                  case 192: return 'Backquote';
+                  case 219: return 'BracketLeft';
+                  case 220: return 'Backslash';
+                  case 221: return 'BracketRight';
+                  case 222: return 'Quote';
+                  default: return '';
+                }
+              };
+
+              ['keydown', 'keyup'].forEach((kEvt) => {
+                window.addEventListener(kEvt, (ev) => {
+                  try {
+                    if (!ev) return;
+                    if (!ev.code || ev.code === 'Unidentified') {
+                      const inferred = inferW3cCode(ev.keyCode || ev.which || 0, ev.location || 0);
+                      if (inferred) {
+                        keyCodeOverrides.set(ev, inferred);
+                      }
+                    }
+                    if (ev.__spatialRelayedKey) return;
+                    if (window !== window.top) {
+                      window.__spatialLastLocalKeyTime = Date.now();
+                      return;
+                    }
+                    const ae = document.activeElement;
+                    const tag = ae && ae.tagName ? ae.tagName.toUpperCase() : '';
+                    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (ae && ae.isContentEditable)) return;
+                    const fr = window.frames;
+                    if (fr && fr.length > 0) {
+                      const payload = {
+                        type: kEvt,
+                        key: ev.key,
+                        code: ev.code,
+                        keyCode: ev.keyCode,
+                        which: ev.which,
+                        location: ev.location,
+                        shiftKey: ev.shiftKey,
+                        ctrlKey: ev.ctrlKey,
+                        altKey: ev.altKey,
+                        metaKey: ev.metaKey,
+                        repeat: ev.repeat
+                      };
+                      for (let i = 0; i < fr.length; i++) {
+                        try { fr[i].postMessage({ __spatialKeyRelay: payload }, '*'); } catch (e) {}
+                      }
+                    }
+                  } catch (e) {}
+                }, true);
+              });
+
+              if (window !== window.top) {
+                window.addEventListener('message', (ev) => {
+                  try {
+                    const k = ev && ev.data && ev.data.__spatialKeyRelay;
+                    if (!k) return;
+                    if (Date.now() - (window.__spatialLastLocalKeyTime || 0) <= 25) return;
+                    const hasGameTarget = !!window.__spatialPointerLockEl || !!document.querySelector('canvas');
+                    if (hasGameTarget) {
+                      const kev = new KeyboardEvent(k.type, {
+                        key: k.key,
+                        code: k.code,
+                        location: k.location || 0,
+                        shiftKey: !!k.shiftKey,
+                        ctrlKey: !!k.ctrlKey,
+                        altKey: !!k.altKey,
+                        metaKey: !!k.metaKey,
+                        repeat: !!k.repeat,
+                        bubbles: true,
+                        cancelable: true
+                      });
+                      Object.defineProperty(kev, 'keyCode', { get: () => k.keyCode });
+                      Object.defineProperty(kev, 'which', { get: () => k.which });
+                      kev.__spatialRelayedKey = true;
+                      const target = window.__spatialPointerLockEl || document.querySelector('canvas') || document.body || window;
+                      target.dispatchEvent(kev);
+                    }
+                    const fr = window.frames;
+                    if (fr && fr.length > 0) {
+                      for (let i = 0; i < fr.length; i++) {
+                        try { fr[i].postMessage({ __spatialKeyRelay: k }, '*'); } catch (e) {}
+                      }
+                    }
+                  } catch (e) {}
+                });
+              }
+
+              ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'contextmenu', 'wheel'].forEach((evtType) => {
+                window.addEventListener(evtType, (ev) => {
+                  if (!ev) return;
+                  if (evtType !== 'auxclick' && evtType !== 'contextmenu' && evtType !== 'wheel') {
+                    remapMmfCanvasEvent(ev);
+                  }
+                  if (ev.target && ev.target.id === 'MMFCanvas') {
+                    try {
+                      if (ev.target.tabIndex < 0) ev.target.tabIndex = 0;
+                      if (evtType === 'pointerdown' || evtType === 'mousedown') {
+                        try { window.focus(); ev.target.focus(); } catch (e) {}
+                      }
+                      const app = ev.target.Hc;
+                      if (app) {
+                        app.hasFocus = true;
+                        if ((evtType === 'pointerdown' || evtType === 'mousedown') && app.G) {
+                          window.__spatialMmfDownHb = app.G.Hb;
+                        } else if ((evtType === 'pointerup' || evtType === 'mouseup')
+                            && app.G
+                            && window.__spatialMmfDownHb !== undefined
+                            && app.G.Hb === window.__spatialMmfDownHb
+                            && typeof window.updateApplication === 'function') {
+                          window.__spatialMmfDownHb = undefined;
+                          try { window.updateApplication(); } catch (e) {}
+                        }
+                      }
+                    } catch (e) {}
+                  }
+                  if (evtType === 'mousedown' || evtType === 'mouseup') {
+                    try {
+                      if (typeof ev.buttons === 'number') {
+                        window.__spatialMouseButtons = ev.buttons;
+                      } else if (evtType === 'mousedown') {
+                        const bit = ev.button === 2 ? 2 : (ev.button === 1 ? 4 : 1);
+                        window.__spatialMouseButtons = (window.__spatialMouseButtons || 0) | bit;
+                      } else {
+                        const bit = ev.button === 2 ? 2 : (ev.button === 1 ? 4 : 1);
+                        window.__spatialMouseButtons = (window.__spatialMouseButtons || 0) & ~bit;
+                      }
+                    } catch (e) {}
+                  }
+                  if (evtType === 'mousedown' && !window.__spatialPointerLockEl) {
+                    try {
+                      const canvas = ev.target && ev.target.closest ? ev.target.closest('canvas') : null;
+                      if (canvas && canvas.getBoundingClientRect) {
+                        const r = canvas.getBoundingClientRect();
+                        const host = (window.location && window.location.hostname || '').toLowerCase();
+                        if (r.width >= 200 && r.height >= 140 && !host.includes('youtube.com') && !host.includes('youtu.be')) {
+                          window.__spatialEmit('__SPATIAL_CANVAS_CLICK__:1');
+                        }
+                      }
+                    } catch (e) {}
                   }
                 }, true);
+              });
+
+              if (typeof window.fetch === 'function' && !window.__spatialFetchRetryWrapped) {
+                window.__spatialFetchRetryWrapped = true;
+                const origFetch = window.fetch.bind(window);
+                window.fetch = function(input, init) {
+                  const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+                  if (typeof url === 'string' && /\\.part\\d+(\\?|$)/i.test(url)) {
+                    const attempt = (n) => origFetch(input, init).then((res) => {
+                      if (!res.ok && n < 6) {
+                        return new Promise((r) => setTimeout(r, 300 * (n + 1))).then(() => attempt(n + 1));
+                      }
+                      if (res.ok && typeof res.arrayBuffer === 'function' && (!init || String(init.method || 'GET').toUpperCase() === 'GET')) {
+                        const origAb = res.arrayBuffer.bind(res);
+                        res.arrayBuffer = () => origAb().catch((err) => {
+                          if (n < 6) {
+                            return new Promise((r) => setTimeout(r, 300 * (n + 1))).then(() => attempt(n + 1)).then((r2) => r2.arrayBuffer());
+                          }
+                          throw err;
+                        });
+                      }
+                      return res;
+                    }).catch((err) => {
+                      if (n < 6) {
+                        return new Promise((r) => setTimeout(r, 300 * (n + 1))).then(() => attempt(n + 1));
+                      }
+                      throw err;
+                    });
+                    return attempt(0);
+                  }
+                  return origFetch(input, init);
+                };
               }
-              const isPreviewMedia = (el) => {
-                try {
-                  if (!el || !el.closest) return false;
-                  if (el.closest('#inline-preview-player, ytd-video-preview, #video-preview')) return true;
-                  const player = el.closest('.html5-video-player');
-                  if (player && player.id && player.id !== 'movie_player' && player.id !== 'shorts-player') return true;
-                  return false;
-                } catch (e) { return false; }
-              };
-              const origPause = HTMLMediaElement.prototype.pause;
-              const origPlay = HTMLMediaElement.prototype.play;
-              HTMLMediaElement.prototype.play = function(...a) {
-                if (isPreviewMedia(this)) {
-                  try { origPause.call(this); } catch (e) {}
-                  return Promise.reject(new DOMException('Inline preview blocked', 'NotAllowedError'));
-                }
-                return origPlay.apply(this, a);
-              };
             }
           } catch (e) {}
 
-          setInterval(() => {
-            try {
-              if (!window.location || !window.location.hostname || !window.location.hostname.includes('youtube.com')) return;
-              installYtHoverPreviewGuard();
-              const previewVids = document.querySelectorAll('ytd-video-preview video, #video-preview video, #inline-preview-player video');
-              for (let i = 0; i < previewVids.length; i++) {
-                try { if (!previewVids[i].paused) previewVids[i].pause(); } catch (e) {}
-              }
-              const ad = document.querySelector('.ad-showing, .ad-interrupting');
-              const v = document.querySelector('video');
-              if (ad && v) {
-                v.muted = true;
-                v.playbackRate = 16.0;
-                if (Number.isFinite(v.duration) && v.duration > 0) {
-                  v.currentTime = v.duration;
+          // 2. YouTube & Web Video Ad Fast-Forward & Skip (only on YouTube hosts)
+          try {
+            const oldYtGuard = document.getElementById('__spatial_yt_preview_guard');
+            if (oldYtGuard) oldYtGuard.remove();
+          } catch (e) {}
+
+          const __spatialHost = (window.location && window.location.hostname || '').toLowerCase();
+          if (__spatialHost.includes('youtube.com')) {
+            setInterval(() => {
+              try {
+                if (document.hidden) return;
+                const mp = document.getElementById('movie_player');
+                const ad = (mp && (mp.classList.contains('ad-showing') || mp.classList.contains('ad-interrupting')))
+                  ? mp
+                  : null;
+                if (!ad) return;
+                const v = mp.querySelector('video') || document.querySelector('video');
+                if (v) {
+                  v.muted = true;
+                  v.playbackRate = 16.0;
+                  if (Number.isFinite(v.duration) && v.duration > 0) {
+                    v.currentTime = v.duration;
+                  }
                 }
-              }
-              const skipBtn = document.querySelector(
-                '.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button-slot button, button.ytp-ad-skip-button'
-              );
-              if (skipBtn) skipBtn.click();
-              const overlayClose = document.querySelector('.ytp-ad-overlay-close-button');
-              if (overlayClose) overlayClose.click();
-            } catch (e) {}
-          }, 1000);
-
-          // 2. Play / Pause / Seek / Periodic sync reporter
-          let lastReportedTime = -1.0;
-          let lastReportedSig = '';
-
-          function reportMedia(action, v) {
-            if (window.__spatialApplyingRemoteMedia) return;
-            if (document.querySelector('.ad-showing, .ad-interrupting')) return;
-
-            const yt = document.getElementById('movie_player');
-            if (!v) v = document.querySelector('video');
-
-            let curTime = 0.0;
-            let isPaused = 0;
-
-            if (yt && typeof yt.getPlayerState === 'function') {
-              const state = yt.getPlayerState();
-              isPaused = (state === 2 || state === -1 || state === 0) ? 1 : 0;
-              curTime = typeof yt.getCurrentTime === 'function' ? yt.getCurrentTime() : (v ? v.currentTime : 0);
-            } else if (v) {
-              isPaused = v.paused ? 1 : 0;
-              curTime = v.currentTime;
-            } else {
-              return;
-            }
-
-            if (isNaN(curTime)) return;
-            curTime = Math.round(curTime * 100) / 100;
-
-            const sig = action + ':' + isPaused + ':' + curTime;
-            if (sig === lastReportedSig && action !== 'seek') return;
-            lastReportedSig = sig;
-            lastReportedTime = curTime;
-            console.debug('__SPATIAL_MEDIA__:' + action + ':' + isPaused + ':' + curTime);
+                const skipBtn = document.querySelector(
+                  '.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button-slot button, button.ytp-ad-skip-button'
+                );
+                if (skipBtn) skipBtn.click();
+                const overlayClose = document.querySelector('.ytp-ad-overlay-close-button');
+                if (overlayClose) overlayClose.click();
+              } catch (e) {}
+            }, 1500);
           }
 
-          const onLocalMediaChange = (action, el) => {
-            if (window.__spatialApplyingRemoteMedia) return;
-            window.__spatialIgnoreRemoteUntilMs = Date.now() + 1500;
-            setTimeout(() => reportMedia(action, el), 60);
-          };
+          // 3. Play / Pause / Seek / Periodic sync reporter (top-level only, skip video call sites)
+          const __isCallHost = __spatialHost.includes('meet.google.com')
+            || __spatialHost.includes('discord.com')
+            || __spatialHost.includes('zoom.us')
+            || __spatialHost.includes('teams.microsoft.com')
+            || __spatialHost.includes('meet.jit.si');
+          if (window === window.top && !__isCallHost) {
+            let lastReportedTime = -1.0;
+            let lastReportedSig = '';
 
-          document.addEventListener('play', (e) => {
-            if (e.target && e.target.tagName === 'VIDEO') {
-              onLocalMediaChange('play', e.target);
-            }
-          }, true);
+            const isInlinePreviewMedia = (el) => {
+              try {
+                return !!(el && el.closest && el.closest('ytd-video-preview, #video-preview, #inline-preview-player, ytd-thumbnail-overlay-inline-playback-renderer'));
+              } catch (e) { return false; }
+            };
 
-          document.addEventListener('pause', (e) => {
-            if (e.target && e.target.tagName === 'VIDEO') {
-              onLocalMediaChange('pause', e.target);
-            }
-          }, true);
-
-          document.addEventListener('seeked', (e) => {
-            if (e.target && e.target.tagName === 'VIDEO') {
-              onLocalMediaChange('seek', e.target);
-            }
-          }, true);
-
-          setInterval(() => {
-            if (window.__spatialApplyingRemoteMedia) return;
-            if (Date.now() < (window.__spatialIgnoreRemoteUntilMs || 0)) return;
-            if (document.querySelector('.ad-showing, .ad-interrupting')) return;
-
-            const yt = document.getElementById('movie_player');
-            const v = document.querySelector('video');
-
-            let isPaused = true;
-            let curTime = 0.0;
-            if (yt && typeof yt.getPlayerState === 'function') {
-              isPaused = (yt.getPlayerState() !== 1);
-              curTime = typeof yt.getCurrentTime === 'function' ? yt.getCurrentTime() : (v ? v.currentTime : 0);
-            } else if (v) {
-              isPaused = v.paused;
-              curTime = v.currentTime;
-            }
-
-            if (!isPaused && !isNaN(curTime)) {
-              const roundedTime = Math.round(curTime * 10) / 10;
-              if (Math.abs(roundedTime - lastReportedTime) >= 1.5) {
-                lastReportedTime = roundedTime;
-                console.debug('__SPATIAL_MEDIA__:tick:0:' + roundedTime);
+            const getMainVideo = () => {
+              const vids = document.querySelectorAll('video');
+              for (let i = 0; i < vids.length; i++) {
+                if (!isInlinePreviewMedia(vids[i])) return vids[i];
               }
+              return null;
+            };
+
+            function reportMedia(action, v) {
+              if (window.__spatialApplyingRemoteMedia) return;
+              if (v && isInlinePreviewMedia(v)) return;
+              if (document.querySelector('.ad-showing, .ad-interrupting')) return;
+
+              const yt = document.getElementById('movie_player');
+              if (!v) v = getMainVideo();
+
+              let curTime = 0.0;
+              let isPaused = 0;
+
+              if (yt && typeof yt.getPlayerState === 'function') {
+                const state = yt.getPlayerState();
+                isPaused = (state === 2 || state === -1 || state === 0) ? 1 : 0;
+                curTime = typeof yt.getCurrentTime === 'function' ? yt.getCurrentTime() : (v ? v.currentTime : 0);
+              } else if (v) {
+                isPaused = v.paused ? 1 : 0;
+                curTime = v.currentTime;
+              } else {
+                return;
+              }
+
+              if (isNaN(curTime)) return;
+              curTime = Math.round(curTime * 100) / 100;
+
+              const sig = action + ':' + isPaused + ':' + curTime;
+              if (sig === lastReportedSig && action !== 'seek') return;
+              lastReportedSig = sig;
+              lastReportedTime = curTime;
+              console.debug('__SPATIAL_MEDIA__:' + action + ':' + isPaused + ':' + curTime);
             }
-          }, 2000);
+
+            const onLocalMediaChange = (action, el) => {
+              if (window.__spatialApplyingRemoteMedia) return;
+              if (isInlinePreviewMedia(el)) return;
+              window.__spatialIgnoreRemoteUntilMs = Date.now() + 1500;
+              setTimeout(() => reportMedia(action, el), 60);
+            };
+
+            document.addEventListener('play', (e) => {
+              if (e.target && e.target.tagName === 'VIDEO') {
+                onLocalMediaChange('play', e.target);
+              }
+            }, true);
+
+            document.addEventListener('pause', (e) => {
+              if (e.target && e.target.tagName === 'VIDEO') {
+                onLocalMediaChange('pause', e.target);
+              }
+            }, true);
+
+            document.addEventListener('seeked', (e) => {
+              if (e.target && e.target.tagName === 'VIDEO') {
+                onLocalMediaChange('seek', e.target);
+              }
+            }, true);
+
+            setInterval(() => {
+              if (document.hidden || window.__spatialApplyingRemoteMedia) return;
+              if (Date.now() < (window.__spatialIgnoreRemoteUntilMs || 0)) return;
+              if (document.querySelector('.ad-showing, .ad-interrupting')) return;
+
+              const yt = document.getElementById('movie_player');
+              const v = getMainVideo();
+
+              let isPaused = true;
+              let curTime = 0.0;
+              if (yt && typeof yt.getPlayerState === 'function') {
+                isPaused = (yt.getPlayerState() !== 1);
+                curTime = typeof yt.getCurrentTime === 'function' ? yt.getCurrentTime() : (v ? v.currentTime : 0);
+              } else if (v) {
+                isPaused = v.paused;
+                curTime = v.currentTime;
+              }
+
+              if (!isPaused && !isNaN(curTime)) {
+                const roundedTime = Math.round(curTime * 10) / 10;
+                if (Math.abs(roundedTime - lastReportedTime) >= 1.5) {
+                  lastReportedTime = roundedTime;
+                  console.debug('__SPATIAL_MEDIA__:tick:0:' + roundedTime);
+                }
+              }
+            }, 3000);
+          }
         })();
         """;
 
@@ -429,9 +1027,64 @@ public final class SpatialBrowserKeyBridge {
           }
 
           let sharedCtx = null;
+          let sharedTap = null;
           let sharedPanner = null;
           let sharedFilter = null;
           let sharedMasterGain = null;
+          window.__spatialBroadcastAudio = window.__spatialBroadcastAudio || false;
+
+          const encodePcm24kBase64 = (inBuf, inRate) => {
+            const ch0 = inBuf.getChannelData(0);
+            const ch1 = inBuf.numberOfChannels > 1 ? inBuf.getChannelData(1) : ch0;
+            const srcLen = ch0.length;
+            const outRate = 24000;
+            const outLen = Math.max(1, Math.floor((srcLen * outRate) / inRate));
+            const bytes = new Uint8Array(outLen * 2);
+            let nonZero = false;
+            const ratio = inRate / outRate;
+            for (let i = 0; i < outLen; i++) {
+              const idx = Math.min(srcLen - 1, Math.floor(i * ratio));
+              let s = (ch0[idx] + ch1[idx]) * 0.5;
+              if (s > 1) s = 1;
+              else if (s < -1) s = -1;
+              const v = (s * 32767) | 0;
+              if (v !== 0) nonZero = true;
+              bytes[i * 2] = v & 0xff;
+              bytes[i * 2 + 1] = (v >> 8) & 0xff;
+            }
+            if (!nonZero) return null;
+            let bin = '';
+            for (let i = 0; i < bytes.length; i++) {
+              bin += String.fromCharCode(bytes[i]);
+            }
+            return btoa(bin);
+          };
+
+          const attachStreamTap = (ctx, tapNode) => {
+            if (!ctx || !tapNode || tapNode.__spatialStreamTapped || !ctx.createScriptProcessor) return;
+            try {
+              const proc = ctx.createScriptProcessor(2048, 2, 1);
+              const silent = ctx.createGain();
+              silent.gain.value = 0;
+              proc.onaudioprocess = (ev) => {
+                if (!window.__spatialBroadcastAudio) return;
+                const b64 = encodePcm24kBase64(ev.inputBuffer, ctx.sampleRate || 48000);
+                if (b64) console.debug('__SPATIAL_STREAM_AUDIO__:' + b64);
+              };
+              tapNode.connect(proc);
+              proc.connect(silent);
+              silent.connect(ctx.destination);
+              tapNode.__spatialStreamTapped = true;
+            } catch (e) {}
+          };
+
+          const refreshStreamTaps = () => {
+            if (!window.__spatialBroadcastAudio) return;
+            if (sharedCtx && sharedTap) attachStreamTap(sharedCtx, sharedTap);
+            ctxControllers.forEach(c => {
+              if (c && c.ctx && c.tap) attachStreamTap(c.ctx, c.tap);
+            });
+          };
 
           const ensureSharedGraph = () => {
             if (isDrmSite) return false;
@@ -441,6 +1094,7 @@ public final class SpatialBrowserKeyBridge {
             try {
               sharedCtx = new Ctx();
               sharedCtx.__spatialInternal = true;
+              sharedTap = sharedCtx.createGain();
               sharedPanner = sharedCtx.createStereoPanner();
               sharedFilter = sharedCtx.createBiquadFilter();
               sharedFilter.type = 'lowpass';
@@ -448,9 +1102,11 @@ public final class SpatialBrowserKeyBridge {
               sharedMasterGain = sharedCtx.createGain();
               sharedPanner.pan.value = window.__spatialPanVal || 0;
               sharedMasterGain.gain.value = window.__spatialGainVal ?? 1;
+              sharedTap.connect(sharedPanner);
               sharedPanner.connect(sharedFilter);
               sharedFilter.connect(sharedMasterGain);
               sharedMasterGain.connect(sharedCtx.destination);
+              if (window.__spatialBroadcastAudio) attachStreamTap(sharedCtx, sharedTap);
               return true;
             } catch (e) {
               sharedCtx = null;
@@ -461,6 +1117,7 @@ public final class SpatialBrowserKeyBridge {
           const canWebAudioHook = (el) => {
             if (isDrmSite) return false;
             try {
+              if (el.closest && el.closest('ytd-video-preview, #video-preview, #inline-preview-player, ytd-thumbnail-overlay-inline-playback-renderer')) return false;
               if (el.mediaKeys || el.__spatialEncrypted || el.srcObject) return false;
               const src = el.currentSrc || el.src || '';
               if (!src || src.startsWith('blob:') || src.startsWith('data:')) return true;
@@ -509,7 +1166,7 @@ public final class SpatialBrowserKeyBridge {
                 const elemGain = sharedCtx.createGain();
                 elemGain.gain.value = el.__spatialSiteVol ?? 1.0;
                 source.connect(elemGain);
-                elemGain.connect(sharedPanner);
+                elemGain.connect(sharedTap);
                 el.__spatialElemGain = elemGain;
                 el.__spatialPannerConnected = true;
               } catch (e) {
@@ -548,6 +1205,7 @@ public final class SpatialBrowserKeyBridge {
                 if (dest && this.context && !this.context.__spatialInternal && !(window.OfflineAudioContext && this.context instanceof window.OfflineAudioContext) && dest === this.context.destination) {
                   let ctrl = this.context.__spatialCtrl;
                   if (!ctrl && this.context.createStereoPanner && this.context.createGain) {
+                    const tap = this.context.createGain();
                     const panner = this.context.createStereoPanner();
                     const filter = this.context.createBiquadFilter ? this.context.createBiquadFilter() : null;
                     if (filter) {
@@ -557,6 +1215,7 @@ public final class SpatialBrowserKeyBridge {
                     const gain = this.context.createGain();
                     panner.pan.value = window.__spatialPanVal || 0;
                     gain.gain.value = window.__spatialGainVal ?? 1;
+                    origConnect.call(tap, panner);
                     if (filter) {
                       origConnect.call(panner, filter);
                       origConnect.call(filter, gain);
@@ -564,12 +1223,13 @@ public final class SpatialBrowserKeyBridge {
                       origConnect.call(panner, gain);
                     }
                     origConnect.call(gain, this.context.destination);
-                    ctrl = { ctx: this.context, panner, filter, gain };
+                    ctrl = { ctx: this.context, tap, panner, filter, gain };
                     this.context.__spatialCtrl = ctrl;
                     ctxControllers.add(ctrl);
+                    if (window.__spatialBroadcastAudio) attachStreamTap(this.context, tap);
                   }
-                  if (ctrl && this !== ctrl.gain && this !== ctrl.panner && this !== ctrl.filter) {
-                    return origConnect.call(this, ctrl.panner, ...rest);
+                  if (ctrl && this !== ctrl.gain && this !== ctrl.panner && this !== ctrl.filter && this !== ctrl.tap) {
+                    return origConnect.call(this, ctrl.tap, ...rest);
                   }
                 }
               } catch (e) {}
@@ -588,13 +1248,31 @@ public final class SpatialBrowserKeyBridge {
           scanDomMedia();
           try {
             let scanPending = false;
-            const observer = new MutationObserver(() => {
+            const nodeHasMedia = (node) => {
+              if (!node || node.nodeType !== 1) return false;
+              const tag = node.tagName;
+              if (tag === 'VIDEO' || tag === 'AUDIO') return true;
+              return !!(node.querySelector && node.querySelector('video, audio'));
+            };
+            const observer = new MutationObserver((mutations) => {
               if (scanPending) return;
+              let foundMedia = false;
+              for (let m = 0; m < mutations.length && !foundMedia; m++) {
+                const added = mutations[m].addedNodes;
+                if (!added || added.length === 0) continue;
+                for (let n = 0; n < added.length; n++) {
+                  if (nodeHasMedia(added[n])) {
+                    foundMedia = true;
+                    break;
+                  }
+                }
+              }
+              if (!foundMedia) return;
               scanPending = true;
               setTimeout(() => {
                 scanPending = false;
                 scanDomMedia();
-              }, 150);
+              }, 500);
             });
             observer.observe(document.documentElement || document.body, { childList: true, subtree: true });
           } catch (e) {}
@@ -610,9 +1288,13 @@ public final class SpatialBrowserKeyBridge {
                       window.__spatialGainVal ?? 1.0,
                       window.__spatialPanVal ?? 0.0,
                       window.__spatialCutoffVal ?? 20000.0
-                    ]
+                    ],
+                    __spatialBroadcastAudio: !!window.__spatialBroadcastAudio
                   }, '*');
                   return;
+                }
+                if (typeof d.__spatialBroadcastAudio === 'boolean' && window.parent !== window) {
+                  if (window.__spatialSetBroadcastAudio) window.__spatialSetBroadcastAudio(d.__spatialBroadcastAudio);
                 }
                 if (Array.isArray(d.__spatialAudioRelay) && window.parent !== window) {
                   if (window.__spatialSetAudio) window.__spatialSetAudio(d.__spatialAudioRelay[0], d.__spatialAudioRelay[1], d.__spatialAudioRelay[2]);
@@ -624,6 +1306,18 @@ public final class SpatialBrowserKeyBridge {
             }
           } catch (e) {}
 
+          window.__spatialSetBroadcastAudio = (enabled) => {
+            window.__spatialBroadcastAudio = !!enabled;
+            if (window.__spatialBroadcastAudio) refreshStreamTaps();
+            try {
+              const fr = window.frames;
+              for (let i = 0; i < fr.length; i++) {
+                try { fr[i].postMessage({ __spatialBroadcastAudio: !!enabled }, '*'); } catch (e) {}
+              }
+            } catch (e) {}
+          };
+
+          let lastDomScanMs = 0;
           window.__spatialSetAudio = (gain, pan, cutoff) => {
             const g = Math.max(0, Math.min(1, Number(gain) || 0));
             const p = Math.max(-1, Math.min(1, Number(pan) || 0));
@@ -640,14 +1334,18 @@ public final class SpatialBrowserKeyBridge {
               }
             } catch (e) {}
 
-            try {
-              const domMedia = document.querySelectorAll('video, audio');
-              for (let i = 0; i < domMedia.length; i++) {
-                if (!domMedia[i].__spatialSeen) {
-                  hookMediaElement(domMedia[i]);
+            const nowMs = Date.now();
+            if (nowMs - lastDomScanMs >= 1000) {
+              lastDomScanMs = nowMs;
+              try {
+                const domMedia = document.querySelectorAll('video, audio');
+                for (let i = 0; i < domMedia.length; i++) {
+                  if (!domMedia[i].__spatialSeen) {
+                    hookMediaElement(domMedia[i]);
+                  }
                 }
-              }
-            } catch (e) {}
+              } catch (e) {}
+            }
 
             mediaSet.forEach(el => {
               if (!el || !el.isConnected) {
@@ -782,6 +1480,9 @@ public final class SpatialBrowserKeyBridge {
         int awtKeyCode = toAwtKeyCode(sdlKey);
         int awtMods = toAwtModifiers(event.modifiers());
         long winScancode = toWin32Scancode(sdlKey);
+        int printable = toPrintableChar(event);
+        char keyChar = (printable != 0) ? (char) printable : java.awt.event.KeyEvent.CHAR_UNDEFINED;
+        int keyLocation = toAwtKeyLocation(sdlKey);
 
         java.awt.event.KeyEvent awtEvent = new java.awt.event.KeyEvent(
             DUMMY_COMPONENT,
@@ -789,7 +1490,8 @@ public final class SpatialBrowserKeyBridge {
             System.currentTimeMillis(),
             awtMods,
             awtKeyCode,
-            (char) awtKeyCode
+            keyChar,
+            keyLocation
         );
         if (UNSAFE != null && SCANCODE_FIELD_OFFSET >= 0 && winScancode != 0) {
             UNSAFE.putLong(awtEvent, SCANCODE_FIELD_OFFSET, winScancode);
@@ -852,17 +1554,22 @@ public final class SpatialBrowserKeyBridge {
 
     private static final String[] CEF_ARGS = {
         "--autoplay-policy=no-user-gesture-required",
-        "--disable-features=EncryptedMediaHdcpPolicyCheck,PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies,MediaFoundationD3D11VideoCapture,MediaFoundationVideoEncodeAccelerator,AllowWgcScreenCapturer,AllowWgcWindowCapturer,ZeroCopyTabCapture,WebGPU,WebGPUService,SkiaGraphite,Vulkan,SpareRendererForSitePerProcess",
+        "--disable-features=EncryptedMediaHdcpPolicyCheck,PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies,MediaFoundationD3D11VideoCapture,AllowWgcScreenCapturer,AllowWgcWindowCapturer,ZeroCopyTabCapture,WebGPU,WebGPUService,SkiaGraphite,Vulkan,SpareRendererForSitePerProcess",
         "--enable-features=PlatformHEVCDecoderSupport,AudioServiceOutOfProcess",
         "--disable-webgpu",
-        "--disable-webrtc-hw-encoding",
-        "--disable-webrtc-hw-decoding",
-        "--disable-accelerated-video-encode",
-        "--disable-gpu-memory-buffer-video-frames",
         "--user-agent=" + CHROME_USER_AGENT,
         "--disable-blink-features=AutomationControlled",
         "--allow-running-insecure-content",
-        "--use-fake-ui-for-media-stream"
+        "--use-fake-ui-for-media-stream",
+        "--renderer-process-limit=4",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-domain-reliability",
+        "--disable-sync",
+        "--metrics-recording-only",
+        "--no-default-browser-check",
+        "--no-first-run",
+        "--disk-cache-size=104857600"
     };
 
     private static void applyCefSwitches(Object cmdLine) {
@@ -990,6 +1697,62 @@ public final class SpatialBrowserKeyBridge {
         }
     }
 
+    private static boolean handleBridgeSignal(Object cefBrowser, String msg) {
+        if (msg == null) return false;
+        if ("__SPATIAL_INPUT_FOCUS__:1".equals(msg)) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null) {
+                mc.execute(() -> SpatialManager.onBrowserTextInputFocus(cefBrowser, true));
+            }
+            return true;
+        } else if ("__SPATIAL_INPUT_FOCUS__:0".equals(msg)) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null) {
+                mc.execute(() -> SpatialManager.onBrowserTextInputFocus(cefBrowser, false));
+            }
+            return true;
+        } else if ("__SPATIAL_POINTER_LOCK__:1".equals(msg)) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null) {
+                mc.execute(() -> SpatialManager.onBrowserPointerLock(cefBrowser, true));
+            }
+            return true;
+        } else if ("__SPATIAL_POINTER_LOCK__:0".equals(msg)) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null) {
+                mc.execute(() -> SpatialManager.onBrowserPointerLock(cefBrowser, false));
+            }
+            return true;
+        } else if ("__SPATIAL_CANVAS_CLICK__:1".equals(msg)) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null) {
+                mc.execute(() -> SpatialManager.onBrowserCanvasClick(cefBrowser));
+            }
+            return true;
+        } else if (msg.startsWith("__SPATIAL_CURSOR_HIDDEN__:")) {
+            boolean hidden = "1".equals(msg.substring("__SPATIAL_CURSOR_HIDDEN__:".length()).trim());
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null) {
+                mc.execute(() -> SpatialManager.onBrowserCursorHidden(cefBrowser, hidden));
+            }
+            return true;
+        } else if (msg.startsWith("__SPATIAL_MEDIA__:")) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null) {
+                String data = msg.substring("__SPATIAL_MEDIA__:".length());
+                mc.execute(() -> SpatialManager.onBrowserMediaState(cefBrowser, data));
+            }
+            return true;
+        } else if (msg.startsWith("__SPATIAL_STREAM_AUDIO__:")) {
+            try {
+                byte[] pcm = java.util.Base64.getDecoder().decode(msg.substring("__SPATIAL_STREAM_AUDIO__:".length()));
+                SpatialStreamManager.onBrowserAudio(cefBrowser, pcm);
+            } catch (Throwable ignored) {}
+            return true;
+        }
+        return false;
+    }
+
     public static void installFocusTracker(MCEFBrowser browser) {
         if (browser == null || displayHandlerRegistered) return;
         try {
@@ -1007,27 +1770,19 @@ public final class SpatialBrowserKeyBridge {
                     if ("onConsoleMessage".equals(name) && args != null && args.length >= 3) {
                         Object cefBrowser = args[0];
                         String msg = args[2] instanceof String s ? s : null;
-                        if ("__SPATIAL_INPUT_FOCUS__:1".equals(msg)) {
-                            Minecraft mc = Minecraft.getInstance();
-                            if (mc != null) {
-                                mc.execute(() -> SpatialManager.onBrowserTextInputFocus(cefBrowser, true));
+                        return handleBridgeSignal(cefBrowser, msg);
+                    } else if ("onTitleChange".equals(name) && args != null && args.length >= 2) {
+                        Object cefBrowser = args[0];
+                        String title = args[1] instanceof String s ? s : null;
+                        if (title != null && title.startsWith("__SPATIAL_BRIDGE__:")) {
+                            String payload = title.substring("__SPATIAL_BRIDGE__:".length());
+                            int pipe = payload.lastIndexOf('|');
+                            if (pipe > 0) {
+                                payload = payload.substring(0, pipe);
                             }
-                            return Boolean.TRUE;
-                        } else if ("__SPATIAL_INPUT_FOCUS__:0".equals(msg)) {
-                            Minecraft mc = Minecraft.getInstance();
-                            if (mc != null) {
-                                mc.execute(() -> SpatialManager.onBrowserTextInputFocus(cefBrowser, false));
-                            }
-                            return Boolean.TRUE;
-                        } else if (msg != null && msg.startsWith("__SPATIAL_MEDIA__:")) {
-                            Minecraft mc = Minecraft.getInstance();
-                            if (mc != null) {
-                                String data = msg.substring("__SPATIAL_MEDIA__:".length());
-                                mc.execute(() -> SpatialManager.onBrowserMediaState(cefBrowser, data));
-                            }
-                            return Boolean.TRUE;
+                            handleBridgeSignal(cefBrowser, payload);
                         }
-                        return Boolean.FALSE;
+                        return null;
                     } else if ("onAddressChange".equals(name) && args != null && args.length >= 3) {
                         Object cefBrowser = args[0];
                         Object frame = args[1];
@@ -1104,8 +1859,7 @@ public final class SpatialBrowserKeyBridge {
                         Object frame = args[1];
                         if (frame != null) {
                             try {
-                                Object isValid = invokeNoArg(frame, "isValid");
-                                if (isValid != null && !Boolean.TRUE.equals(isValid)) return null;
+                                if (!isFrameValid(frame)) return null;
                                 Method exec = executeJsMethod;
                                 if (exec == null) {
                                     exec = frame.getClass().getMethod("executeJavaScript", String.class, String.class, int.class);
@@ -1131,7 +1885,11 @@ public final class SpatialBrowserKeyBridge {
                                     exec.invoke(frame, VIRTUAL_MIC_JS, "spatialweb://virtual-mic", 0);
                                 }
                                 if ("onLoadEnd".equals(name)) {
+                                    exec.invoke(frame, FOCUS_TRACKER_JS, "spatialweb://focus-tracker", 0);
                                     Object cefBrowser = args[0];
+                                    if (cefBrowser != null && SpatialStreamManager.isCefBrowserBroadcasting(cefBrowser)) {
+                                        exec.invoke(frame, "if (window.__spatialSetBroadcastAudio) window.__spatialSetBroadcastAudio(true); else window.__spatialBroadcastAudio = true;", "spatialweb://broadcast-audio", 0);
+                                    }
                                     Minecraft mc = Minecraft.getInstance();
                                     if (mc != null && cefBrowser != null && !isYouTube) {
                                         mc.execute(() -> {
@@ -1187,7 +1945,7 @@ public final class SpatialBrowserKeyBridge {
                                     if (needsHeaders) {
                                         Method setHdr = request.getClass().getMethod("setHeaderByName", String.class, String.class, boolean.class);
                                         setHdr.setAccessible(true);
-                                        setHdr.invoke(request, "Sec-CH-UA", "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"146\", \"Google Chrome\";v=\"146\"", true);
+                                        setHdr.invoke(request, "Sec-CH-UA", "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"152\", \"Google Chrome\";v=\"152\"", true);
                                         setHdr.invoke(request, "Sec-CH-UA-Mobile", "?0", true);
                                         setHdr.invoke(request, "Sec-CH-UA-Platform", "\"Windows\"", true);
                                         setHdr.invoke(request, "User-Agent", CHROME_USER_AGENT, true);
@@ -1232,8 +1990,9 @@ public final class SpatialBrowserKeyBridge {
                             if (now - lastCrash >= 30_000L) {
                                 RENDER_CRASH_BURST.set(1);
                             }
+                            String crashUrl = cefBrowser != null ? String.valueOf(invokeNoArg(cefBrowser, "getURL")) : "";
                             if (burst <= 3) {
-                                System.err.println("[SpatialWeb] Renderer process terminated (status=" + status + ", burst=" + burst + "), reloading page...");
+                                System.err.println("[SpatialWeb] Renderer process terminated (status=" + status + ", burst=" + burst + ", url=" + crashUrl + "), reloading page...");
                                 if (cefBrowser != null) {
                                     try {
                                         Method reloadM = cefBrowser.getClass().getMethod("reload");
@@ -1337,6 +2096,27 @@ public final class SpatialBrowserKeyBridge {
           window.__spatialVoiceMicPort = window.__spatialVoiceMicPort || 0;
           window.__spatialVoiceCamEnabled = window.__spatialVoiceCamEnabled || false;
 
+          if (navigator.permissions && navigator.permissions.query) {
+            try {
+              const origPermQuery = navigator.permissions.query.bind(navigator.permissions);
+              navigator.permissions.query = async (desc) => {
+                const name = desc && desc.name ? String(desc.name).toLowerCase() : '';
+                if ((name === 'microphone' && window.__spatialVoiceMicEnabled) ||
+                    (name === 'camera' && window.__spatialVoiceCamEnabled)) {
+                  return {
+                    state: 'granted',
+                    name: desc.name,
+                    onchange: null,
+                    addEventListener() {},
+                    removeEventListener() {},
+                    dispatchEvent() { return false; }
+                  };
+                }
+                return origPermQuery(desc);
+              };
+            } catch (e) {}
+          }
+
           if (!navigator.mediaDevices) return;
           const origEnum = navigator.mediaDevices.enumerateDevices
             ? navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices)
@@ -1346,50 +2126,42 @@ public final class SpatialBrowserKeyBridge {
             : null;
 
           const RING_SIZE = 32768;
-          const PREBUFFER_SAMPLES = 3840; // 80ms jitter buffer at 48kHz
-          const MAX_LATENCY_SAMPLES = 12000; // 250ms cap
-          const ring = new Float32Array(RING_SIZE);
-          let writeIdx = 0;
-          let readIdx = 0;
-          let buffered = 0;
-          let playing = false;
-          let lastSample = 0;
-          let micCtx = null;
-          let workletPort = null;
+          const PREBUFFER_SAMPLES = 960; // 20ms jitter buffer at 48kHz
+          const MAX_LATENCY_SAMPLES = 5760; // 120ms cap
+          const activeMicSinks = new Set();
 
-          function pushSamples(int16Arr) {
-            if (workletPort) {
-              const floats = new Float32Array(int16Arr.length);
-              for (let i = 0; i < int16Arr.length; i++) {
-                floats[i] = int16Arr[i] / 32768.0;
-              }
-              workletPort.postMessage(floats, [floats.buffer]);
+          function pushSamplesToSink(sink, floats) {
+            if (!sink || sink.closed) return;
+            if (sink.ctx && sink.ctx.state === 'suspended') {
+              sink.ctx.resume().catch(() => {});
+            }
+            if (sink.workletPort) {
+              const copy = new Float32Array(floats);
+              sink.workletPort.postMessage(copy, [copy.buffer]);
               return;
             }
-            for (let i = 0; i < int16Arr.length; i++) {
-              if (buffered >= RING_SIZE) {
-                readIdx = (readIdx + 1) % RING_SIZE;
-                buffered--;
+            for (let i = 0; i < floats.length; i++) {
+              if (sink.buffered >= RING_SIZE) {
+                sink.readIdx = (sink.readIdx + 1) % RING_SIZE;
+                sink.buffered--;
               }
-              ring[writeIdx] = int16Arr[i] / 32768.0;
-              writeIdx = (writeIdx + 1) % RING_SIZE;
-              buffered++;
+              sink.ring[sink.writeIdx] = floats[i];
+              sink.writeIdx = (sink.writeIdx + 1) % RING_SIZE;
+              sink.buffered++;
             }
-            if (buffered > MAX_LATENCY_SAMPLES) {
-              const drop = buffered - (PREBUFFER_SAMPLES + 960);
-              readIdx = (readIdx + drop) % RING_SIZE;
-              buffered -= drop;
+            if (sink.buffered > MAX_LATENCY_SAMPLES) {
+              const drop = sink.buffered - (PREBUFFER_SAMPLES + 480);
+              sink.readIdx = (sink.readIdx + drop) % RING_SIZE;
+              sink.buffered -= drop;
             }
-            if (!playing && buffered >= PREBUFFER_SAMPLES) {
-              playing = true;
+            if (!sink.playing && sink.buffered >= PREBUFFER_SAMPLES) {
+              sink.playing = true;
+              sink.underrunCount = 0;
             }
           }
 
           window.__spatialPushMicPcm = (b64) => {
             if (!window.__spatialVoiceMicEnabled || !b64) return;
-            if (micCtx && micCtx.state === 'suspended') {
-              micCtx.resume().catch(() => {});
-            }
             try {
               const bin = atob(b64);
               const bytes = new Uint8Array(bin.length);
@@ -1398,13 +2170,49 @@ public final class SpatialBrowserKeyBridge {
               }
               const evenLen = bytes.length & ~1;
               if (evenLen > 0) {
-                pushSamples(new Int16Array(bytes.buffer, 0, evenLen / 2));
+                const int16Arr = new Int16Array(bytes.buffer, 0, evenLen / 2);
+                const floats = new Float32Array(int16Arr.length);
+                for (let i = 0; i < int16Arr.length; i++) {
+                  floats[i] = int16Arr[i] / 32768.0;
+                }
+                activeMicSinks.forEach((sink) => pushSamplesToSink(sink, floats));
+              }
+            } catch (e) {}
+            try {
+              const fr = window.frames;
+              for (let i = 0; i < fr.length; i++) {
+                try { fr[i].postMessage({ __spatialMicPcmRelay: b64 }, '*'); } catch (e) {}
               }
             } catch (e) {}
           };
 
+          window.addEventListener('message', (ev) => {
+            const d = ev && ev.data;
+            if (!d || typeof d !== 'object') return;
+            if (typeof d.__spatialMicPcmRelay === 'string' && window.__spatialPushMicPcm) {
+              window.__spatialPushMicPcm(d.__spatialMicPcmRelay);
+            } else if (typeof d.__spatialMicEnableRelay === 'boolean') {
+              window.__spatialVoiceMicEnabled = d.__spatialMicEnableRelay;
+            } else if (typeof d.__spatialCamFrameRelay === 'string' && window.__spatialPushCamFrame) {
+              window.__spatialPushCamFrame(d.__spatialCamFrameRelay);
+            } else if (d.__spatialCamStateRelay && typeof d.__spatialCamStateRelay === 'object') {
+              window.__spatialVoiceCamEnabled = !!d.__spatialCamStateRelay.enabled;
+              if (typeof d.__spatialCamStateRelay.fps === 'number' && window.__spatialUpdateCamFps) {
+                window.__spatialUpdateCamFps(d.__spatialCamStateRelay.fps);
+              }
+              if (!window.__spatialVoiceCamEnabled && window.__spatialPushCamBlack) {
+                window.__spatialPushCamBlack();
+              }
+            } else if (d.__spatialCamBlackRelay && window.__spatialPushCamBlack) {
+              window.__spatialPushCamBlack();
+            }
+          });
+
           function configureVirtualAudioTrack(track) {
             if (!track) return;
+            try {
+              Object.defineProperty(track, 'label', { get: () => 'Simple Voice Chat (In-Game)', configurable: true });
+            } catch (e) {}
             const origGetSettings = track.getSettings ? track.getSettings.bind(track) : () => ({});
             track.getSettings = () => ({
               ...origGetSettings(),
@@ -1413,22 +2221,111 @@ public final class SpatialBrowserKeyBridge {
               echoCancellation: false,
               channelCount: 1,
               sampleRate: 48000,
-              deviceId: 'spatialweb-voicechat-mic'
+              deviceId: 'spatialweb-voicechat-mic',
+              groupId: 'spatialweb'
             });
+            track.getCapabilities = () => ({
+              deviceId: 'spatialweb-voicechat-mic',
+              groupId: 'spatialweb',
+              channelCount: { min: 1, max: 1 },
+              sampleRate: { min: 48000, max: 48000 },
+              autoGainControl: [false],
+              echoCancellation: [false],
+              noiseSuppression: [false]
+            });
+            track.getConstraints = () => ({ deviceId: 'spatialweb-voicechat-mic' });
             track.applyConstraints = async () => {};
+          }
+
+          function attachScriptProcessorFallback(sink, ctx, dest) {
+            if (sink.closed || sink.proc) return;
+            const proc = ctx.createScriptProcessor(1024, 1, 1);
+            const silentOsc = ctx.createConstantSource ? ctx.createConstantSource() : null;
+            const silentGain = ctx.createGain();
+            silentGain.gain.value = 0.0;
+            if (silentOsc) {
+              silentOsc.offset.value = 0.0;
+              silentOsc.connect(silentGain);
+              silentGain.connect(proc);
+              try { silentOsc.start(); } catch (e) {}
+            }
+            proc.onaudioprocess = (ev) => {
+              const out = ev.outputBuffer.getChannelData(0);
+              for (let i = 0; i < out.length; i++) {
+                if (sink.playing && sink.buffered > 0) {
+                  const s = sink.ring[sink.readIdx];
+                  sink.readIdx = (sink.readIdx + 1) % RING_SIZE;
+                  sink.buffered--;
+                  sink.lastSample = s;
+                  sink.underrunCount = 0;
+                  out[i] = s;
+                } else {
+                  if (sink.playing) {
+                    sink.underrunCount++;
+                    if (sink.underrunCount > 256) {
+                      sink.playing = false;
+                    }
+                  }
+                  sink.lastSample *= 0.92;
+                  out[i] = Math.abs(sink.lastSample) < 1e-6 ? (Math.random() - 0.5) * 1e-6 : sink.lastSample;
+                }
+              }
+            };
+            proc.connect(dest);
+            sink.proc = proc;
+            sink.silentOsc = silentOsc;
+            sink.silentGain = silentGain;
           }
 
           function createVirtualMicStream() {
             const AudioCtx = window.AudioContext || window.webkitAudioContext;
             const ctx = new AudioCtx({ sampleRate: 48000 });
-            micCtx = ctx;
+            ctx.__spatialInternal = true;
             if (ctx.state === 'suspended') {
               ctx.resume().catch(() => {});
             }
             const dest = ctx.createMediaStreamDestination();
-            dest.stream.getAudioTracks().forEach(configureVirtualAudioTrack);
+            const sink = {
+              ctx,
+              dest,
+              ring: new Float32Array(RING_SIZE),
+              writeIdx: 0,
+              readIdx: 0,
+              buffered: 0,
+              playing: false,
+              underrunCount: 0,
+              lastSample: 0,
+              workletPort: null,
+              workletNode: null,
+              proc: null,
+              silentOsc: null,
+              silentGain: null,
+              closed: false
+            };
+            activeMicSinks.add(sink);
 
-            // Try AudioWorklet on real-time audio thread first; fallback to ScriptProcessor(2048) if CSP blocks blob:
+            dest.stream.getAudioTracks().forEach((track) => {
+              configureVirtualAudioTrack(track);
+              const cleanup = () => {
+                if (sink.closed) return;
+                sink.closed = true;
+                activeMicSinks.delete(sink);
+                try { if (sink.silentOsc) sink.silentOsc.stop(); } catch (e) {}
+                try { if (sink.proc) sink.proc.disconnect(); } catch (e) {}
+                try { if (sink.workletNode) sink.workletNode.disconnect(); } catch (e) {}
+                try { ctx.close(); } catch (e) {}
+              };
+              track.addEventListener('ended', cleanup);
+              const origStop = track.stop ? track.stop.bind(track) : null;
+              if (origStop) {
+                track.stop = () => {
+                  origStop();
+                  cleanup();
+                };
+              }
+            });
+
+            // Try AudioWorklet on real-time audio thread first; fallback to retained ScriptProcessor(1024) if CSP blocks blob:
             let usedWorklet = false;
             if (ctx.audioWorklet) {
               try {
@@ -1437,11 +2334,11 @@ public final class SpatialBrowserKeyBridge {
                     constructor() {
                       super();
                       this.RING = 32768;
-                      this.PREBUF = 3840;
-                      this.MAXLAT = 12000;
+                      this.PREBUF = 960;
+                      this.MAXLAT = 5760;
                       this.ring = new Float32Array(this.RING);
                       this.w = 0; this.r = 0; this.buf = 0;
-                      this.playing = false; this.last = 0;
+                      this.playing = false; this.underrun = 0; this.last = 0;
                       this.port.onmessage = (e) => {
                         const arr = e.data;
                         for (let i = 0; i < arr.length; i++) {
@@ -1451,11 +2348,14 @@ public final class SpatialBrowserKeyBridge {
                           this.buf++;
                         }
                         if (this.buf > this.MAXLAT) {
-                          const d = this.buf - (this.PREBUF + 960);
+                          const d = this.buf - (this.PREBUF + 480);
                           this.r = (this.r + d) % this.RING;
                           this.buf -= d;
                         }
-                        if (!this.playing && this.buf >= this.PREBUF) this.playing = true;
+                        if (!this.playing && this.buf >= this.PREBUF) {
+                          this.playing = true;
+                          this.underrun = 0;
+                        }
                       };
                     }
                     process(inputs, outputs) {
@@ -1467,11 +2367,15 @@ public final class SpatialBrowserKeyBridge {
                           this.r = (this.r + 1) % this.RING;
                           this.buf--;
                           this.last = s;
+                          this.underrun = 0;
                           out[i] = s;
                         } else {
-                          this.playing = false;
-                          this.last *= 0.85;
-                          out[i] = Math.abs(this.last) < 0.0001 ? 0 : this.last;
+                          if (this.playing) {
+                            this.underrun++;
+                            if (this.underrun > 256) this.playing = false;
+                          }
+                          this.last *= 0.92;
+                          out[i] = Math.abs(this.last) < 1e-6 ? (Math.random() - 0.5) * 1e-6 : this.last;
                         }
                       }
                       return true;
@@ -1482,63 +2386,44 @@ public final class SpatialBrowserKeyBridge {
                 const blobUrl = URL.createObjectURL(new Blob([workletSrc], { type: 'application/javascript' }));
                 usedWorklet = true;
                 ctx.audioWorklet.addModule(blobUrl).then(() => {
-                  const node = new AudioWorkletNode(ctx, 'spatial-mic-proc', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1] });
-                  workletPort = node.port;
-                  node.connect(dest);
                   URL.revokeObjectURL(blobUrl);
-                }).catch(() => {
-                  workletPort = null;
-                  const proc = ctx.createScriptProcessor(2048, 1, 1);
-                  proc.onaudioprocess = (ev) => {
-                    const out = ev.outputBuffer.getChannelData(0);
-                    for (let i = 0; i < out.length; i++) {
-                      if (playing && buffered > 0) {
-                        const s = ring[readIdx];
-                        readIdx = (readIdx + 1) % RING_SIZE;
-                        buffered--;
-                        lastSample = s;
-                        out[i] = s;
-                      } else {
-                        playing = false;
-                        lastSample *= 0.85;
-                        out[i] = Math.abs(lastSample) < 0.0001 ? 0 : lastSample;
-                      }
+                  if (sink.closed) return;
+                  const node = new AudioWorkletNode(ctx, 'spatial-mic-proc', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1] });
+                  sink.workletNode = node;
+                  sink.workletPort = node.port;
+                  node.connect(dest);
+                  if (sink.buffered > 0) {
+                    const flush = new Float32Array(sink.buffered);
+                    for (let i = 0; i < flush.length; i++) {
+                      flush[i] = sink.ring[sink.readIdx];
+                      sink.readIdx = (sink.readIdx + 1) % RING_SIZE;
                     }
-                  };
-                  proc.connect(dest);
+                    sink.buffered = 0;
+                    node.port.postMessage(flush, [flush.buffer]);
+                  }
+                }).catch(() => {
+                  try { URL.revokeObjectURL(blobUrl); } catch (e) {}
+                  sink.workletPort = null;
+                  attachScriptProcessorFallback(sink, ctx, dest);
                 });
               } catch (e) {
                 usedWorklet = false;
               }
             }
             if (!usedWorklet) {
-              const proc = ctx.createScriptProcessor(2048, 1, 1);
-              proc.onaudioprocess = (ev) => {
-                const out = ev.outputBuffer.getChannelData(0);
-                for (let i = 0; i < out.length; i++) {
-                  if (playing && buffered > 0) {
-                    const s = ring[readIdx];
-                    readIdx = (readIdx + 1) % RING_SIZE;
-                    buffered--;
-                    lastSample = s;
-                    out[i] = s;
-                  } else {
-                    playing = false;
-                    lastSample *= 0.85;
-                    out[i] = Math.abs(lastSample) < 0.0001 ? 0 : lastSample;
-                  }
-                }
-              };
-              proc.connect(dest);
+              attachScriptProcessorFallback(sink, ctx, dest);
             }
             return dest.stream;
           }
 
-          // Virtual Webcam (<canvas>.captureStream)
+          // Virtual Webcam (<canvas>.captureStream + off-main-thread decode & latest-frame coalescing)
           let camCanvas = null;
           let camCtx = null;
           let camImg = null;
+          let camLastSource = null;
           let camLoading = false;
+          let pendingCamB64 = null;
+          const activeCamTracks = new Set();
 
           function ensureCamCanvas() {
             if (!camCanvas) {
@@ -1546,9 +2431,9 @@ public final class SpatialBrowserKeyBridge {
               const c = document.createElement('canvas');
               if (!c || typeof c.getContext !== 'function') return null;
               camCanvas = c;
-              camCanvas.width = 640;
-              camCanvas.height = 360;
-              camCtx = camCanvas.getContext('2d', { willReadFrequently: true });
+              camCanvas.width = 1280;
+              camCanvas.height = 720;
+              camCtx = camCanvas.getContext('2d', { alpha: false, desynchronized: true });
               if (camCtx) {
                 camCtx.fillStyle = '#000000';
                 camCtx.fillRect(0, 0, camCanvas.width, camCanvas.height);
@@ -1557,36 +2442,199 @@ public final class SpatialBrowserKeyBridge {
             return camCanvas;
           }
 
+          let lastCamDrawMs = 0;
+          let camKeepAliveTimer = null;
+
+          function requestCamTrackFrames() {
+            activeCamTracks.forEach((t) => {
+              try {
+                if (t && t.readyState === 'live' && typeof t.requestFrame === 'function') {
+                  t.requestFrame();
+                }
+              } catch (e) {}
+            });
+          }
+
           window.__spatialPushCamBlack = () => {
-            if (!camCtx || !camCanvas) return;
-            camCtx.fillStyle = '#000000';
-            camCtx.fillRect(0, 0, camCanvas.width, camCanvas.height);
+            pendingCamB64 = null;
+            if (camCtx && camCanvas) {
+              camCtx.fillStyle = '#000000';
+              camCtx.fillRect(0, 0, camCanvas.width, camCanvas.height);
+              lastCamDrawMs = Date.now();
+              requestCamTrackFrames();
+            }
+            try {
+              const fr = window.frames;
+              for (let i = 0; i < fr.length; i++) {
+                try { fr[i].postMessage({ __spatialCamBlackRelay: true }, '*'); } catch (e) {}
+              }
+            } catch (e) {}
           };
 
-          window.__spatialPushCamFrame = (b64) => {
-            if (!window.__spatialVoiceCamEnabled || !b64 || camLoading) return;
+          function drawDecodedCamSource(source, w, h, closeAfter) {
             ensureCamCanvas();
-            if (!camImg) {
-              camImg = new Image();
-              camImg.onload = () => {
-                camLoading = false;
-                if (camImg.naturalWidth > 0 && camImg.naturalHeight > 0 &&
-                    (camCanvas.width !== camImg.naturalWidth || camCanvas.height !== camImg.naturalHeight)) {
-                  camCanvas.width = camImg.naturalWidth;
-                  camCanvas.height = camImg.naturalHeight;
-                }
-                if (camCtx) camCtx.drawImage(camImg, 0, 0, camCanvas.width, camCanvas.height);
-              };
-              camImg.onerror = () => { camLoading = false; };
+            if (w > 0 && h > 0 && (camCanvas.width !== w || camCanvas.height !== h)) {
+              camCanvas.width = w;
+              camCanvas.height = h;
+            }
+            if (camCtx) {
+              camCtx.drawImage(source, 0, 0, camCanvas.width, camCanvas.height);
+              lastCamDrawMs = Date.now();
+              requestCamTrackFrames();
+            }
+            if (closeAfter && source && typeof source.close === 'function') {
+              if (camLastSource && camLastSource !== source && typeof camLastSource.close === 'function') {
+                try { camLastSource.close(); } catch (e) {}
+              }
+              camLastSource = source;
+            }
+          }
+
+          function decodeNextCamFrame(b64) {
+            if (!window.__spatialVoiceCamEnabled || !b64) {
+              camLoading = false;
+              return;
             }
             camLoading = true;
+            const finishAndDrain = () => {
+              camLoading = false;
+              if (pendingCamB64 && window.__spatialVoiceCamEnabled) {
+                const next = pendingCamB64;
+                pendingCamB64 = null;
+                decodeNextCamFrame(next);
+              }
+            };
+            if (!camImg) camImg = new Image();
             camImg.src = 'data:image/jpeg;base64,' + b64;
+            if (typeof camImg.decode === 'function') {
+              camImg.decode().then(() => {
+                drawDecodedCamSource(camImg, camImg.naturalWidth, camImg.naturalHeight, false);
+                camLastSource = camImg;
+                finishAndDrain();
+              }).catch(finishAndDrain);
+            } else {
+              camImg.onload = () => {
+                drawDecodedCamSource(camImg, camImg.naturalWidth, camImg.naturalHeight, false);
+                camLastSource = camImg;
+                finishAndDrain();
+              };
+              camImg.onerror = finishAndDrain;
+            }
+          }
+
+          window.__spatialPushCamFrame = (b64) => {
+            if (!window.__spatialVoiceCamEnabled || !b64) return;
+            try {
+              const fr = window.frames;
+              if (fr && fr.length > 0) {
+                for (let i = 0; i < fr.length; i++) {
+                  try { fr[i].postMessage({ __spatialCamFrameRelay: b64 }, '*'); } catch (e) {}
+                }
+              }
+            } catch (e) {}
+            if (camLoading) {
+              pendingCamB64 = b64;
+              return;
+            }
+            decodeNextCamFrame(b64);
+          };
+
+          function configureVirtualVideoTrack(track, fps) {
+            if (!track) return;
+            try {
+              Object.defineProperty(track, 'label', { get: () => 'SpatialWeb Screen Cam (In-Game)', configurable: true });
+            } catch (e) {}
+            const origGetSettings = track.getSettings ? track.getSettings.bind(track) : () => ({});
+            track.getSettings = () => ({
+              ...origGetSettings(),
+              width: camCanvas ? camCanvas.width : 1280,
+              height: camCanvas ? camCanvas.height : 720,
+              frameRate: window.__spatialVoiceCamFps || fps,
+              deviceId: 'spatialweb-screen-cam',
+              groupId: 'spatialweb-cam'
+            });
+            track.getCapabilities = () => ({
+              deviceId: 'spatialweb-screen-cam',
+              groupId: 'spatialweb-cam',
+              width: { min: 320, max: 1920 },
+              height: { min: 180, max: 1080 },
+              frameRate: { min: 1, max: 60 }
+            });
+            track.getConstraints = () => ({ deviceId: 'spatialweb-screen-cam' });
+            track.applyConstraints = async () => {};
+          }
+
+          function stopCamKeepAlive() {
+            if (camKeepAliveTimer) {
+              clearInterval(camKeepAliveTimer);
+              camKeepAliveTimer = null;
+            }
+          }
+
+          function ensureCamKeepAlive(fps) {
+            stopCamKeepAlive();
+            if (!window.__spatialVoiceCamEnabled || activeCamTracks.size === 0) return;
+            const interval = Math.max(80, Math.floor(1000 / Math.max(1, fps)));
+            camKeepAliveTimer = setInterval(() => {
+              if (!window.__spatialVoiceCamEnabled || activeCamTracks.size === 0 || !camCtx || !camCanvas) {
+                stopCamKeepAlive();
+                return;
+              }
+              if (Date.now() - lastCamDrawMs >= interval) {
+                if (camLastSource) {
+                  try {
+                    camCtx.drawImage(camLastSource, 0, 0, camCanvas.width, camCanvas.height);
+                  } catch (e) {
+                    camCtx.fillStyle = '#000000';
+                    camCtx.fillRect(0, 0, camCanvas.width, camCanvas.height);
+                  }
+                } else {
+                  camCtx.fillStyle = '#000000';
+                  camCtx.fillRect(0, 0, camCanvas.width, camCanvas.height);
+                }
+                lastCamDrawMs = Date.now();
+                requestCamTrackFrames();
+              }
+            }, interval);
+          }
+
+          window.__spatialUpdateCamFps = (fps) => {
+            window.__spatialVoiceCamFps = fps || 30;
+            if (!window.__spatialVoiceCamEnabled) {
+              stopCamKeepAlive();
+            } else if (activeCamTracks.size > 0) {
+              ensureCamKeepAlive(window.__spatialVoiceCamFps);
+            }
           };
 
           function createVirtualCamStream() {
             const canvas = ensureCamCanvas();
-            const fps = window.__spatialVoiceCamFps || 15;
-            return canvas.captureStream(fps);
+            const fps = window.__spatialVoiceCamFps || 30;
+            if (camCtx) {
+              camCtx.fillStyle = '#000000';
+              camCtx.fillRect(0, 0, canvas.width, canvas.height);
+              lastCamDrawMs = Date.now();
+            }
+            const stream = canvas.captureStream(fps);
+            stream.getVideoTracks().forEach(t => {
+              activeCamTracks.add(t);
+              configureVirtualVideoTrack(t, fps);
+              const cleanupTrack = () => {
+                activeCamTracks.delete(t);
+                if (activeCamTracks.size === 0) stopCamKeepAlive();
+              };
+              t.addEventListener('ended', cleanupTrack);
+              const origStop = t.stop ? t.stop.bind(t) : null;
+              if (origStop) {
+                t.stop = () => {
+                  origStop();
+                  cleanupTrack();
+                };
+              }
+              try { if (typeof t.requestFrame === 'function') t.requestFrame(); } catch (e) {}
+            });
+            ensureCamKeepAlive(fps);
+            return stream;
           }
 
           if (origEnum) {
@@ -1595,6 +2643,7 @@ public final class SpatialBrowserKeyBridge {
               try { list = await origEnum(); } catch (e) {}
               let result = list;
               if (window.__spatialVoiceMicEnabled) {
+                const otherAudio = result.filter(d => d && d.kind === 'audioinput' && d.deviceId !== 'default' && d.deviceId !== 'spatialweb-voicechat-mic');
                 const nonAudioInputs = result.filter(d => d && d.kind !== 'audioinput');
                 result = [
                   {
@@ -1611,10 +2660,12 @@ public final class SpatialBrowserKeyBridge {
                     groupId: 'spatialweb',
                     toJSON() { return this; }
                   },
+                  ...otherAudio,
                   ...nonAudioInputs
                 ];
               }
               if (window.__spatialVoiceCamEnabled) {
+                const otherVideo = result.filter(d => d && d.kind === 'videoinput' && d.deviceId !== 'spatialweb-screen-cam');
                 const nonVideoInputs = result.filter(d => d && d.kind !== 'videoinput');
                 result = [
                   ...nonVideoInputs,
@@ -1624,7 +2675,8 @@ public final class SpatialBrowserKeyBridge {
                     label: 'SpatialWeb Screen Cam (In-Game)',
                     groupId: 'spatialweb-cam',
                     toJSON() { return this; }
-                  }
+                  },
+                  ...otherVideo
                 ];
               }
               return result;
@@ -1663,6 +2715,21 @@ public final class SpatialBrowserKeyBridge {
               return origGum(constraints);
             };
           }
+
+          if (navigator.mediaDevices.getDisplayMedia) {
+            const origGdm = navigator.mediaDevices.getDisplayMedia.bind(navigator.mediaDevices);
+            navigator.mediaDevices.getDisplayMedia = async (constraints) => {
+              if (window.__spatialVoiceCamEnabled) {
+                const combined = new MediaStream();
+                createVirtualCamStream().getVideoTracks().forEach(t => combined.addTrack(t));
+                if (constraints && constraints.audio && window.__spatialVoiceMicEnabled) {
+                  createVirtualMicStream().getAudioTracks().forEach(t => combined.addTrack(t));
+                }
+                return combined;
+              }
+              return origGdm(constraints);
+            };
+          }
         })();
         """;
 
@@ -1671,7 +2738,8 @@ public final class SpatialBrowserKeyBridge {
         String js = VIRTUAL_MIC_JS
             + "\nwindow.__spatialVoiceMicEnabled = " + enabled + ";"
             + "\nwindow.__spatialVoiceMicPort = " + port + ";"
-            + (enabled ? "\ntry { if (navigator.mediaDevices) navigator.mediaDevices.dispatchEvent(new Event('devicechange')); } catch (e) {}" : "");
+            + "\ntry { for (let i = 0; i < window.frames.length; i++) { try { window.frames[i].postMessage({ __spatialMicEnableRelay: " + enabled + " }, '*'); } catch (e) {} } } catch (e) {}"
+            + "\ntry { if (navigator.mediaDevices) navigator.mediaDevices.dispatchEvent(new Event('devicechange')); } catch (e) {}";
         executeMainFrameJavaScript(browser, js, "spatialweb://virtual-mic-state");
     }
 
@@ -1685,8 +2753,10 @@ public final class SpatialBrowserKeyBridge {
         String js = VIRTUAL_MIC_JS
             + "\nwindow.__spatialVoiceCamEnabled = " + enabled + ";"
             + "\nwindow.__spatialVoiceCamFps = " + fps + ";"
+            + "\nif (window.__spatialUpdateCamFps) window.__spatialUpdateCamFps(" + fps + ");"
             + "\nif (!" + enabled + " && window.__spatialPushCamBlack) window.__spatialPushCamBlack();"
-            + (enabled ? "\ntry { if (navigator.mediaDevices) navigator.mediaDevices.dispatchEvent(new Event('devicechange')); } catch (e) {}" : "");
+            + "\ntry { for (let i = 0; i < window.frames.length; i++) { try { window.frames[i].postMessage({ __spatialCamStateRelay: { enabled: " + enabled + ", fps: " + fps + " } }, '*'); } catch (e) {} } } catch (e) {}"
+            + "\ntry { if (navigator.mediaDevices) navigator.mediaDevices.dispatchEvent(new Event('devicechange')); } catch (e) {}";
         executeMainFrameJavaScript(browser, js, "spatialweb://virtual-cam-state");
     }
 
@@ -1712,6 +2782,39 @@ public final class SpatialBrowserKeyBridge {
         executeJavaScript(browser, BLUR_ACTIVE_ELEMENT_JS, "spatialweb://blur-active");
     }
 
+    public static void injectMouseDelta(MCEFBrowser browser, int dx, int dy, int cx, int cy) {
+        if (browser == null) return;
+        String call = "if (window.__spatialInjectMouseDelta) window.__spatialInjectMouseDelta(" + dx + "," + dy + "," + cx + "," + cy + ");";
+        executeMainFrameJavaScript(browser, call, "spatialweb://mouse-delta");
+    }
+
+    public static void exitBrowserPointerLock(MCEFBrowser browser) {
+        if (browser == null) return;
+        executeMainFrameJavaScript(
+            browser,
+            "if (window.__spatialForceExitPointerLock) { window.__spatialForceExitPointerLock(); } else if (document && document.exitPointerLock) { try { document.exitPointerLock(); } catch (e) {} }",
+            "spatialweb://exit-pointer-lock"
+        );
+    }
+
+    public static void syncPointerLockState(MCEFBrowser browser) {
+        if (browser == null) return;
+        executeMainFrameJavaScript(
+            browser,
+            "if (window.__spatialSyncPointerLock) window.__spatialSyncPointerLock();",
+            "spatialweb://sync-pointer-lock"
+        );
+    }
+
+    public static void injectPointerLockDelta(MCEFBrowser browser, int dx, int dy, int cx, int cy) {
+        if (browser == null) return;
+        executeMainFrameJavaScript(
+            browser,
+            "if (window.__spatialInjectMouseDelta) window.__spatialInjectMouseDelta(" + dx + "," + dy + "," + cx + "," + cy + ");",
+            "spatialweb://pointer-lock-delta"
+        );
+    }
+
     public static void updateSpatialAudio(MCEFBrowser browser, float gain, float pan) {
         updateSpatialAudio(browser, gain, pan, 20000.0f);
     }
@@ -1732,6 +2835,12 @@ public final class SpatialBrowserKeyBridge {
         // getFrameByIdentifier from the render thread at audio-update rate hits speculative/detached
         // frames during YouTube navigation and crashes the renderer. Iframes get the values via postMessage relay.
         executeMainFrameJavaScript(browser, call, "spatialweb://spatial-audio");
+    }
+
+    public static void setBroadcastAudioCapture(MCEFBrowser browser, boolean enabled) {
+        if (browser == null) return;
+        String call = "if (window.__spatialSetBroadcastAudio) { window.__spatialSetBroadcastAudio(" + enabled + "); } else { window.__spatialBroadcastAudio = " + enabled + "; }";
+        executeMainFrameJavaScript(browser, call, "spatialweb://broadcast-audio");
     }
 
     public static void applyRemoteMediaState(MCEFBrowser browser, String action, boolean paused, double time) {
@@ -1813,12 +2922,49 @@ public final class SpatialBrowserKeyBridge {
         executeMainFrameJavaScript(browser, js, "spatialweb://media-sync");
     }
 
+    private static final java.util.concurrent.ConcurrentHashMap<String, Method> NO_ARG_METHOD_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Class<?>, Method> LOAD_URL_METHOD_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+
+    public static Object getCefBrowser(Object browser) {
+        return browser == null ? null : invokeNoArg(browser, "getCefBrowser");
+    }
+
+    public static void setBrowserFrameRate(MCEFBrowser browser, int fps) {
+        if (browser == null) return;
+        int clamped = Math.clamp(fps, 1, 60);
+        try {
+            Object target = getCefBrowser(browser);
+            if (target == null) target = browser;
+            Method m = setWindowlessFpsMethod;
+            if (m == null) {
+                m = target.getClass().getMethod("setWindowlessFrameRate", int.class);
+                m.setAccessible(true);
+                setWindowlessFpsMethod = m;
+            }
+            m.invoke(target, clamped);
+        } catch (Throwable ignored) {}
+    }
+
+    public static boolean matchesCefBrowser(Object browser, Object cefBrowser) {
+        if (browser == null || cefBrowser == null) return false;
+        return browser == cefBrowser || getCefBrowser(browser) == cefBrowser;
+    }
+
     public static void loadUrl(MCEFBrowser browser, String url) {
         if (browser == null || url == null || url.isBlank()) return;
         try {
-            Method m = browser.getClass().getMethod("loadURL", String.class);
-            m.setAccessible(true);
-            m.invoke(browser, url);
+            Method m = LOAD_URL_METHOD_CACHE.computeIfAbsent(browser.getClass(), cls -> {
+                try {
+                    Method found = cls.getMethod("loadURL", String.class);
+                    found.setAccessible(true);
+                    return found;
+                } catch (Throwable ignored) {
+                    return null;
+                }
+            });
+            if (m != null) {
+                m.invoke(browser, url);
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -1868,15 +3014,28 @@ public final class SpatialBrowserKeyBridge {
         executeJavaScript(browser, script, sourceUrl);
     }
 
-    private static void executeJavaScript(MCEFBrowser browser, String script, String sourceUrl) {
+    private static boolean isFrameValid(Object frame) {
+        if (frame == null) return false;
+        try {
+            Method m = frameIsValidMethod;
+            if (m == null) {
+                m = frame.getClass().getMethod("isValid");
+                m.setAccessible(true);
+                frameIsValidMethod = m;
+            }
+            Object res = m.invoke(frame);
+            return res == null || Boolean.TRUE.equals(res);
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    public static void executeJavaScript(MCEFBrowser browser, String script, String sourceUrl) {
         if (browser == null) return;
         try {
             Object checkFrame = getMainFrame(browser);
-            if (checkFrame != null) {
-                Object isValid = invokeNoArg(checkFrame, "isValid");
-                if (isValid != null && !Boolean.TRUE.equals(isValid)) {
-                    return;
-                }
+            if (checkFrame != null && !isFrameValid(checkFrame)) {
+                return;
             }
         } catch (Throwable ignored) {}
         try {
@@ -1893,9 +3052,7 @@ public final class SpatialBrowserKeyBridge {
         try {
             Object frame = getMainFrame(browser);
             if (frame == null) frame = getActiveFrame(browser);
-            if (frame == null) return;
-            Object isValid = invokeNoArg(frame, "isValid");
-            if (isValid != null && !Boolean.TRUE.equals(isValid)) {
+            if (frame == null || !isFrameValid(frame)) {
                 return;
             }
             Method exec = executeJsMethod;
@@ -1910,10 +3067,19 @@ public final class SpatialBrowserKeyBridge {
     }
 
     private static Object invokeNoArg(Object target, String methodName) {
+        if (target == null || methodName == null) return null;
         try {
-            Method m = target.getClass().getMethod(methodName);
-            m.setAccessible(true);
-            return m.invoke(target);
+            String key = target.getClass().getName() + "#" + methodName;
+            Method m = NO_ARG_METHOD_CACHE.computeIfAbsent(key, k -> {
+                try {
+                    Method found = target.getClass().getMethod(methodName);
+                    found.setAccessible(true);
+                    return found;
+                } catch (Throwable ignored) {
+                    return null;
+                }
+            });
+            return m != null ? m.invoke(target) : null;
         } catch (Throwable ignored) {
             return null;
         }
@@ -2102,7 +3268,45 @@ public final class SpatialBrowserKeyBridge {
             case InputConstants.KEY_LSHIFT, InputConstants.KEY_RSHIFT -> java.awt.event.KeyEvent.VK_SHIFT;
             case InputConstants.KEY_LCONTROL, InputConstants.KEY_RCONTROL -> java.awt.event.KeyEvent.VK_CONTROL;
             case InputConstants.KEY_LALT, InputConstants.KEY_RALT -> java.awt.event.KeyEvent.VK_ALT;
+            case InputConstants.KEY_CAPSLOCK -> java.awt.event.KeyEvent.VK_CAPS_LOCK;
+            case InputConstants.KEY_F1 -> java.awt.event.KeyEvent.VK_F1;
+            case InputConstants.KEY_F2 -> java.awt.event.KeyEvent.VK_F2;
+            case InputConstants.KEY_F3 -> java.awt.event.KeyEvent.VK_F3;
+            case InputConstants.KEY_F4 -> java.awt.event.KeyEvent.VK_F4;
+            case InputConstants.KEY_F5 -> java.awt.event.KeyEvent.VK_F5;
+            case InputConstants.KEY_F6 -> java.awt.event.KeyEvent.VK_F6;
+            case InputConstants.KEY_F7 -> java.awt.event.KeyEvent.VK_F7;
+            case InputConstants.KEY_F8 -> java.awt.event.KeyEvent.VK_F8;
+            case InputConstants.KEY_F9 -> java.awt.event.KeyEvent.VK_F9;
+            case InputConstants.KEY_F10 -> java.awt.event.KeyEvent.VK_F10;
+            case InputConstants.KEY_F11 -> java.awt.event.KeyEvent.VK_F11;
+            case InputConstants.KEY_F12 -> java.awt.event.KeyEvent.VK_F12;
+            case InputConstants.KEY_NUMPAD0 -> java.awt.event.KeyEvent.VK_NUMPAD0;
+            case InputConstants.KEY_NUMPAD1 -> java.awt.event.KeyEvent.VK_NUMPAD1;
+            case InputConstants.KEY_NUMPAD2 -> java.awt.event.KeyEvent.VK_NUMPAD2;
+            case InputConstants.KEY_NUMPAD3 -> java.awt.event.KeyEvent.VK_NUMPAD3;
+            case InputConstants.KEY_NUMPAD4 -> java.awt.event.KeyEvent.VK_NUMPAD4;
+            case InputConstants.KEY_NUMPAD5 -> java.awt.event.KeyEvent.VK_NUMPAD5;
+            case InputConstants.KEY_NUMPAD6 -> java.awt.event.KeyEvent.VK_NUMPAD6;
+            case InputConstants.KEY_NUMPAD7 -> java.awt.event.KeyEvent.VK_NUMPAD7;
+            case InputConstants.KEY_NUMPAD8 -> java.awt.event.KeyEvent.VK_NUMPAD8;
+            case InputConstants.KEY_NUMPAD9 -> java.awt.event.KeyEvent.VK_NUMPAD9;
             default -> java.awt.event.KeyEvent.VK_UNDEFINED;
+        };
+    }
+
+    private static int toAwtKeyLocation(int sdlKey) {
+        return switch (sdlKey) {
+            case InputConstants.KEY_LSHIFT, InputConstants.KEY_LCONTROL, InputConstants.KEY_LALT ->
+                java.awt.event.KeyEvent.KEY_LOCATION_LEFT;
+            case InputConstants.KEY_RSHIFT, InputConstants.KEY_RCONTROL, InputConstants.KEY_RALT ->
+                java.awt.event.KeyEvent.KEY_LOCATION_RIGHT;
+            case InputConstants.KEY_NUMPAD0, InputConstants.KEY_NUMPAD1, InputConstants.KEY_NUMPAD2,
+                 InputConstants.KEY_NUMPAD3, InputConstants.KEY_NUMPAD4, InputConstants.KEY_NUMPAD5,
+                 InputConstants.KEY_NUMPAD6, InputConstants.KEY_NUMPAD7, InputConstants.KEY_NUMPAD8,
+                 InputConstants.KEY_NUMPAD9, InputConstants.KEY_NUMPADENTER ->
+                java.awt.event.KeyEvent.KEY_LOCATION_NUMPAD;
+            default -> java.awt.event.KeyEvent.KEY_LOCATION_STANDARD;
         };
     }
 }

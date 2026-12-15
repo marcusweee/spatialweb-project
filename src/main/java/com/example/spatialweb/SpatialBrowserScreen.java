@@ -5,7 +5,7 @@ import com.mojang.renderpearl.api.textures.FilterMode;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.render.TextureSetup;
 import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.renderer.state.gui.BlitRenderState;
 import net.minecraft.network.chat.Component;
 import org.joml.Matrix3x2f;
@@ -19,8 +19,8 @@ public class SpatialBrowserScreen extends Screen {
     }
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
-        super.extractRenderState(graphics, mouseX, mouseY, delta);
+    public void extractRenderState(GuiGraphicsExtractor graphics) {
+        super.extractRenderState(graphics);
 
         if (!spatialScreen.hasActiveTexture()) {
             extractMenuBackground(graphics);
@@ -34,7 +34,7 @@ public class SpatialBrowserScreen extends Screen {
         int bottom = height - margin;
         var sampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
         graphics.guiRenderState.addGuiElement(new BlitRenderState(
-            RenderPipelines.GUI_TEXTURED,
+            GuiPipeline.TEXTURED,
             TextureSetup.singleTexture(spatialScreen.getActiveTextureView(), sampler),
             new Matrix3x2f(),
             left,

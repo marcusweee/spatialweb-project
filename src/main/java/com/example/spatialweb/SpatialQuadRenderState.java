@@ -1,13 +1,13 @@
 package com.example.spatialweb;
 
 import com.mojang.blaze3d.vertex.VertexConsumer;
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.navigation.ScreenRectangle;
 import net.minecraft.client.gui.render.TextureSetup;
 import net.minecraft.client.renderer.state.gui.GuiElementRenderState;
 
 public final class SpatialQuadRenderState implements GuiElementRenderState {
-    private final RenderPipeline pipeline;
+    private final GuiPipeline pipeline;
     private final TextureSetup textureSetup;
     private final float[] projectedX;
     private final float[] projectedY;
@@ -16,7 +16,7 @@ public final class SpatialQuadRenderState implements GuiElementRenderState {
     private final ScreenRectangle bounds;
 
     public SpatialQuadRenderState(
-        RenderPipeline pipeline,
+        GuiPipeline pipeline,
         TextureSetup textureSetup,
         float[] projectedX,
         float[] projectedY,
@@ -77,7 +77,7 @@ public final class SpatialQuadRenderState implements GuiElementRenderState {
     }
 
     @Override
-    public RenderPipeline pipeline() {
+    public GuiPipeline pipeline() {
         return pipeline;
     }
 

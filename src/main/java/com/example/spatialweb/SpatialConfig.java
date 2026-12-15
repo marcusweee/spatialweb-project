@@ -2,6 +2,7 @@ package com.example.spatialweb;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.loader.api.FabricLoader;
 
 import java.io.File;
@@ -13,10 +14,10 @@ public class SpatialConfig {
     private static final File CONFIG_FILE = new File(FabricLoader.getInstance().getConfigDir().toFile(), "spatialweb.json");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    public int spawnKey = 46; // '.' (GLFW_KEY_PERIOD)
-    public int deleteKey = 44; // ',' (GLFW_KEY_COMMA)
-    public int deleteAllKey = 39; // '\'' (GLFW_KEY_APOSTROPHE)
-    public int pauseFollowKey = 342; // Left Alt (GLFW_KEY_LEFT_ALT)
+    public int spawnKey = InputConstants.KEY_PERIOD; // '.'
+    public int deleteKey = InputConstants.KEY_COMMA; // ','
+    public int deleteAllKey = InputConstants.KEY_APOSTROPHE; // '\''
+    public int pauseFollowKey = InputConstants.KEY_LALT; // Left Alt
 
     public static SpatialConfig INSTANCE = new SpatialConfig();
 
@@ -26,17 +27,17 @@ public class SpatialConfig {
                 SpatialConfig loaded = GSON.fromJson(reader, SpatialConfig.class);
                 if (loaded != null) {
                     INSTANCE = loaded;
-                    if (INSTANCE.spawnKey == 0 || INSTANCE.spawnKey == 73) {
-                        INSTANCE.spawnKey = 46;
+                    if (INSTANCE.spawnKey == 0 || INSTANCE.spawnKey == 73 || INSTANCE.spawnKey == 46) {
+                        INSTANCE.spawnKey = InputConstants.KEY_PERIOD;
                     }
-                    if (INSTANCE.deleteKey == 0 || INSTANCE.deleteKey == 85) {
-                        INSTANCE.deleteKey = 44;
+                    if (INSTANCE.deleteKey == 0 || INSTANCE.deleteKey == 85 || INSTANCE.deleteKey == 44) {
+                        INSTANCE.deleteKey = InputConstants.KEY_COMMA;
                     }
-                    if (INSTANCE.deleteAllKey == 0 || INSTANCE.deleteAllKey == 52) {
-                        INSTANCE.deleteAllKey = 39;
+                    if (INSTANCE.deleteAllKey == 0 || INSTANCE.deleteAllKey == 39) {
+                        INSTANCE.deleteAllKey = InputConstants.KEY_APOSTROPHE;
                     }
-                    if (INSTANCE.pauseFollowKey == 0) {
-                        INSTANCE.pauseFollowKey = 342;
+                    if (INSTANCE.pauseFollowKey == 0 || INSTANCE.pauseFollowKey == 342) {
+                        INSTANCE.pauseFollowKey = InputConstants.KEY_LALT;
                     }
                 }
             } catch (IOException e) {

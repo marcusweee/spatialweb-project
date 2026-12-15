@@ -28,11 +28,19 @@ public class ServerSpatialScreen {
     public float borderThickness = 0.015f;
     public int highlightColor = 0xFFFFFF;
     public int chromeColor = 0xFFFFFF;
+    public volatile int camResOrdinal = 1;
+    public volatile int camFpsOrdinal = 1;
 
     public transient volatile boolean voiceMicNearby = false;
     public transient volatile float voiceAudioMaxDist = 24.0f;
     public transient volatile boolean voiceCamEnabled = false;
+    public transient volatile int voiceCamChunks = 6;
     public transient volatile UUID voiceSubscriberUuid = null;
+
+    public transient volatile UUID activeCallId = null;
+    public transient volatile boolean callCamEnabled = true;
+    public transient volatile boolean callMicEnabled = true;
+    public transient volatile UUID cameraHostUuid = null;
 
     public ServerSpatialScreen(
         UUID id,
@@ -111,6 +119,8 @@ public class ServerSpatialScreen {
         json.addProperty("borderThickness", borderThickness);
         json.addProperty("highlightColor", highlightColor);
         json.addProperty("chromeColor", chromeColor);
+        json.addProperty("camResOrdinal", camResOrdinal);
+        json.addProperty("camFpsOrdinal", camFpsOrdinal);
         return json;
     }
 
@@ -154,6 +164,8 @@ public class ServerSpatialScreen {
             if (json.has("borderThickness")) screen.borderThickness = json.get("borderThickness").getAsFloat();
             if (json.has("highlightColor")) screen.highlightColor = json.get("highlightColor").getAsInt();
             if (json.has("chromeColor")) screen.chromeColor = json.get("chromeColor").getAsInt();
+            if (json.has("camResOrdinal")) screen.camResOrdinal = Math.clamp(json.get("camResOrdinal").getAsInt(), 0, 2);
+            if (json.has("camFpsOrdinal")) screen.camFpsOrdinal = Math.clamp(json.get("camFpsOrdinal").getAsInt(), 0, 2);
 
             return screen;
         } catch (Throwable t) {

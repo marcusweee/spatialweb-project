@@ -7,7 +7,7 @@ import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.render.TextureSetup;
-import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.phys.HitResult;
@@ -19,7 +19,7 @@ public final class SpatialHudElement implements HudElement {
     private static final int MIN_GRID_SIZE = 16;
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor graphics, DeltaTracker deltaTracker) {
+    public void extractRenderState(GuiGraphicsExtractor graphics) {
         Minecraft client = Minecraft.getInstance();
         float screenWidth = graphics.guiWidth();
         float screenHeight = graphics.guiHeight();
@@ -70,7 +70,7 @@ public final class SpatialHudElement implements HudElement {
             if (projectedX == null) continue;
 
             graphics.guiRenderState.addGuiElement(new SpatialQuadRenderState(
-                RenderPipelines.GUI_TEXTURED,
+                GuiPipeline.TEXTURED,
                 TextureSetup.singleTexture(screen.getActiveTextureView(), sampler),
                 projectedX, projectedY, visibleCells, gridSize
             ));

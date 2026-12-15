@@ -9,6 +9,7 @@
     "MinecraftMixin",
     "CameraMixin",
     "GameRendererMixin",
+    "HudMixin",
     "MCEFBrowserImplMixin",
     "MCEFApiImplMixin"
   ],

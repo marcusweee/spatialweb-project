@@ -35,7 +35,7 @@ public class KeyboardHandlerMixin {
                 return;
             }
             int key = event.key();
-            if (key == InputConstants.KEY_ESCAPE) {
+            if (key == InputConstants.KEY_ESCAPE && !SpatialManager.forcedKeyboardMode) {
                 if (action == InputConstants.PRESS) {
                     SpatialManager.unfocusKeyboard();
                 }
@@ -48,8 +48,12 @@ public class KeyboardHandlerMixin {
                 }
             }
 
-            if (action != InputConstants.RELEASE) {
+            if (action == InputConstants.PRESS) {
                 SpatialBrowserKeyBridge.handleKeyPress(focused.browser, event);
+            } else if (action == InputConstants.REPEAT) {
+                if (!focused.isPointerLocked) {
+                    SpatialBrowserKeyBridge.handleKeyPress(focused.browser, event);
+                }
             } else {
                 SpatialBrowserKeyBridge.handleKeyRelease(focused.browser, event);
             }

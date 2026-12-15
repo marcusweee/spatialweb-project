@@ -61,6 +61,10 @@ public class SpatialScreen {
             CamResolution[] vals = values();
             return vals[(ordinal() + 1) % vals.length];
         }
+        public static CamResolution fromOrdinal(int ord) {
+            CamResolution[] vals = values();
+            return vals[Math.clamp(ord, 0, vals.length - 1)];
+        }
     }
 
     public enum CamFps {
@@ -74,16 +78,32 @@ public class SpatialScreen {
             CamFps[] vals = values();
             return vals[(ordinal() + 1) % vals.length];
         }
+        public static CamFps fromOrdinal(int ord) {
+            CamFps[] vals = values();
+            return vals[Math.clamp(ord, 0, vals.length - 1)];
+        }
     }
 
     public volatile boolean isStreamViewer = false;
     public volatile boolean isStreamBroadcasting = false;
     public volatile VoiceMicMode voiceMicMode = VoiceMicMode.OFF;
+    public volatile float voiceMicGain = 1.0f;   // 0.25 .. 2.0
     public volatile boolean voiceCamEnabled = false;
-    public volatile CamResolution camResolution = CamResolution.P360;
-    public volatile CamFps camFps = CamFps.FPS_15;
+    public volatile boolean camAlwaysOn = false; // false = Auto (players in front), true = Always ON
+    public volatile float camFov = 72.0f;        // 50.0 .. 100.0 degrees
+    public volatile CamResolution camResolution = CamResolution.P720;
+    public volatile CamFps camFps = CamFps.FPS_30;
     public volatile int camViewChunks = 6;
     public volatile String originalWebUrl = "https://www.google.com";
+    public volatile boolean browserInitDeferred = false;
+    public volatile boolean paintSkipActive = false;
+    private int lastAppliedBrowserFps = -1;
+    private long lastAdaptiveCheckMs = 0L;
+    private long lastAutoResizeMs = 0L;
+    private int currentAutoTier = -1;
+    private boolean lastWindowActive = true;
+    private Vec3 lastFollowTargetPos = null;
+    private Vec3 lastFollowEyePos = null;
     public com.mojang.renderpearl.api.textures.GpuTexture streamTexture;
     public com.mojang.renderpearl.api.textures.GpuTextureView streamTextureView;
 
@@ -128,18 +148,64 @@ public class SpatialScreen {
     private float lastSentAudioGain = -1.0f;
     private float lastSentAudioPan = -99.0f;
     private float lastSentAudioCutoff = -1.0f;
+    private SoundPhysicsBridge.Acoustics cachedAcoustics = SoundPhysicsBridge.DEFAULT_ACOUSTICS;
+    private long lastAcousticsEvalMs = 0L;
+    private double lastAcousticsEyeX = Double.NaN, lastAcousticsEyeY = Double.NaN, lastAcousticsEyeZ = Double.NaN;
+    private double lastAcousticsPosX = Double.NaN, lastAcousticsPosY = Double.NaN, lastAcousticsPosZ = Double.NaN;
     public int lastBrowserWidth = -1;
     public int lastBrowserHeight = -1;
     private long lastBrowserResizeAtMs = 0L;
-    private int lastMouseX = Integer.MIN_VALUE;
-    private int lastMouseY = Integer.MIN_VALUE;
+    public int lastMouseX = Integer.MIN_VALUE;
+    public int lastMouseY = Integer.MIN_VALUE;
+    public boolean isPointerLocked = false;
+    public boolean isCursorHidden = false;
+    public double lockedCursorX = -1.0;
+    public double lockedCursorY = -1.0;
 
     public static final int PIXELS_PER_UNIT = 450;
+    public static final int MIN_BROWSER_WIDTH = 256;
+    public static final int MAX_BROWSER_WIDTH = 3840;
+    public static final int MIN_BROWSER_HEIGHT = 144;
+    public static final int MAX_BROWSER_HEIGHT = 2160;
+    public static final int AUTO_MAX_WIDTH = 2560;
+    public static final int AUTO_MAX_HEIGHT = 1440;
+    private static final double DEFAULT_SCREEN_DIAGONAL = Math.hypot(2.4, 1.35);
     public static final float ROTATION_GRID_DEGREES = 10.0f;
     public static final double HANDLE_POPUP_DISTANCE = 6.0;
     public static final long ROTATION_IDLE_TIMEOUT_MS = 5000L;
 
-    public enum HitZone { NONE, WEB, FRAME_MARGIN, TOP_BAR, MINIMIZE_BAR, FOLLOW_BUTTON, LOCK_BUTTON, CORNER_TL, CORNER_TR, CORNER_BL, CORNER_BR }
+    public enum BrowserResolutionMode {
+        LOW("Low", "480p", 480),
+        MEDIUM("Medium", "720p", 720),
+        HIGH("High", "1080p", 1080),
+        CUSTOM("Custom", "Custom", 0);
+
+        public final String label;
+        public final String tag;
+        public final int targetHeight;
+
+        BrowserResolutionMode(String label, String tag, int targetHeight) {
+            this.label = label;
+            this.tag = tag;
+            this.targetHeight = targetHeight;
+        }
+
+        public static BrowserResolutionMode fromName(String raw) {
+            if (raw == null || raw.isBlank()) return MEDIUM;
+            try {
+                return valueOf(raw.trim().toUpperCase(java.util.Locale.ROOT));
+            } catch (IllegalArgumentException ignored) {
+                return MEDIUM;
+            }
+        }
+    }
+
+    public BrowserResolutionMode browserResMode = BrowserResolutionMode.MEDIUM;
+    public boolean autoResolutionEnabled = true;
+    public int customBrowserWidth = 1280;
+    public int customBrowserHeight = 720;
+
+    public enum HitZone { NONE, WEB, FRAME_MARGIN, TOP_BAR, MINIMIZE_BAR, FOLLOW_BUTTON, LOCK_BUTTON, CORNER_TL, CORNER_TR, CORNER_BL, CORNER_BR, CALL_OVERLAY, CALL_CAM_BTN, CALL_MIC_BTN, CALL_END_BTN, CALL_REQ_POPUP, CALL_REQ_ACCEPT_BTN, CALL_REQ_DECLINE_BTN, CALL_REQ_CANCEL_BTN }
     public enum RotAxis { NONE, X, Y, Z }
 
     public RotAxis currentRotAxis = RotAxis.NONE;
@@ -189,9 +255,16 @@ public class SpatialScreen {
     public boolean isClosing = false;
     public float topBarPopupProgress = 0.0f;
     public final float[] cornerPopupProgress = new float[4];
+    private final boolean[] nearCornerScratch = new boolean[4];
     public float focusGlowProgress = 0.0f;
     public float topBarHoverProgress = 0.0f;
     public final float[] cornerHoverProgress = new float[4];
+    public float callCamHoverProgress = 0.0f;
+    public float callMicHoverProgress = 0.0f;
+    public float callEndHoverProgress = 0.0f;
+    public float callReqAcceptHoverProgress = 0.0f;
+    public float callReqDeclineHoverProgress = 0.0f;
+    public float callReqCancelHoverProgress = 0.0f;
     public boolean isMinimized = false;
     public float minimizeProgress = 0.0f;
     public float minimizeBarPopupProgress = 0.0f;
@@ -202,6 +275,31 @@ public class SpatialScreen {
     public String dimension = "minecraft:overworld";
 
     public record RayHit(SpatialScreen screen, double distance, float u, float v, HitZone zone) {}
+    public record CallBannerLayout(float pillHalfW, float pillY0, float pillY1, float sideGap, float sideBtnW, float btnY0, float btnY1) {}
+
+    public CallBannerLayout computeCallBannerLayout(float lifeScale) {
+        float sf = getScaleFactor();
+        float halfH = (this.height * 0.5f) * lifeScale;
+        float borderOff = (this.borderEnabled && this.borderOpacity > 0.002f) ? this.borderThickness : 0.0f;
+        float glowStartH = halfH + borderOff;
+        float gap = getHandleGap();
+        float thick = getHandleThickness();
+        float barT = Math.clamp(this.topBarPopupProgress, 0.0f, 1.0f);
+        float topBarLift = barT * (thick + 0.022f * sf);
+        float pillY0 = this.isMinimized
+            ? (-glowStartH - gap + 0.024f * sf)
+            : (glowStartH + gap + 0.015f * sf + topBarLift);
+        float pillH = 0.125f * sf;
+        float pillY1 = pillY0 + pillH;
+        float pillHalfW = Math.clamp(this.width * 0.20f, 0.26f * sf, 0.44f * sf);
+        float sideGap = 0.024f * sf;
+        float sideBtnW = 0.195f * sf;
+        float btnH = 0.095f * sf;
+        float btnCenterY = (pillY0 + pillY1) * 0.5f;
+        float btnY0 = btnCenterY - btnH * 0.5f;
+        float btnY1 = btnCenterY + btnH * 0.5f;
+        return new CallBannerLayout(pillHalfW, pillY0, pillY1, sideGap, sideBtnW, btnY0, btnY1);
+    }
 
     public SpatialScreen(Vec3 pos, Vec3 facingPoint, String url) {
         this(UUID.randomUUID(), pos, facingPoint, url);
@@ -287,22 +385,50 @@ public class SpatialScreen {
         this.dimension = (dimension != null && !dimension.isBlank()) ? dimension : "minecraft:overworld";
         updateRotationFromAngles();
 
-        initBrowser();
+        initBrowser(true);
     }
 
     private void initBrowser() {
+        initBrowser(false);
+    }
+
+    private void initBrowser(boolean allowDefer) {
         if (this.currentUrl != null && this.currentUrl.startsWith("spatialstream://")) {
             this.isStreamViewer = true;
+            this.browserInitDeferred = false;
             SpatialStreamManager.startReceiving(this, this.currentUrl);
             return;
         }
+        if (allowDefer) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null && mc.level != null && mc.player != null) {
+                String curDim = mc.level.dimension().identifier().toString();
+                double wakeDist = SpatialWorldRenderer.getMaxRenderDistance(mc) + 12.0;
+                boolean differentDim = this.dimension != null && !curDim.equals(this.dimension);
+                boolean tooFar = this.position != null && this.position.distanceToSqr(mc.player.position()) > wakeDist * wakeDist;
+                if (this.isMinimized || differentDim || tooFar) {
+                    this.browserInitDeferred = true;
+                    return;
+                }
+            }
+        }
+        this.browserInitDeferred = false;
         SpatialWebClient.MCEF_INITIALIZATION.getFuture()
             .thenAccept(api -> Minecraft.getInstance().execute(() -> {
                 try {
-                    int pxW = Math.max(100, (int) (this.width * PIXELS_PER_UNIT));
-                    int pxH = Math.max(100, (int) (this.height * PIXELS_PER_UNIT));
+                    if (this.isClosing || this.isFullyClosed() || this.browser != null) {
+                        return;
+                    }
+                    if (allowDefer && this.isMinimized) {
+                        this.browserInitDeferred = true;
+                        return;
+                    }
+                    int pxW = computeTargetBrowserWidth();
+                    int pxH = computeTargetBrowserHeight();
                     this.browser = api.createBrowser(this.currentUrl, false);
                     this.browser.resize(pxW, pxH);
+                    SpatialBrowserKeyBridge.setBrowserFrameRate(this.browser, 30);
+                    this.lastAppliedBrowserFps = 30;
                     this.lastBrowserWidth = pxW;
                     this.lastBrowserHeight = pxH;
                     this.lastBrowserResizeAtMs = System.currentTimeMillis();
@@ -412,7 +538,7 @@ public class SpatialScreen {
         }
 
         if (this.browser == null) {
-            initBrowser();
+            initBrowser(false);
         } else {
             SpatialBrowserKeyBridge.loadUrl(this.browser, normalized);
             this.lastSentAudioGain = -1.0f;
@@ -565,9 +691,10 @@ public class SpatialScreen {
     }
 
     public void updateSpatialAudio(Vec3 eyePos, Vec3 lookVec, float masterSoundVolume, double maxRenderDist) {
-        if (browser == null) return;
+        boolean inCall = SpatialCallManager.isScreenInCall(this.id);
+        if (browser == null && !isStreamViewer && !inCall) return;
         long now = System.currentTimeMillis();
-        if (now - lastAudioUpdateMs < 40L) return;
+        if (now - lastAudioUpdateMs < 100L) return;
 
         double relX = eyePos.x - position.x;
         double relY = eyePos.y - position.y;
@@ -585,20 +712,53 @@ public class SpatialScreen {
             maxRenderDist
         );
 
-        // Sound Physics Remastered acoustics (block occlusion, lowpass filtering, and attenuation)
-        SoundPhysicsBridge.Acoustics acoustics = SoundPhysicsBridge.evaluate(
-            this.position,
-            eyePos,
-            Minecraft.getInstance().level
-        );
+        float baseGain = distGain * facingFactor * screenVolume * masterSoundVolume * lifeGain * renderDistGain;
+        if (!inCall && baseGain <= 0.001f) {
+            lastAudioUpdateMs = now;
+            if (lastSentAudioGain > 0.001f || lastSentAudioGain < 0.0f) {
+                lastSentAudioGain = 0.0f;
+                lastSentAudioPan = 0.0f;
+                lastSentAudioCutoff = 20000.0f;
+                if (isStreamViewer) {
+                    SpatialStreamManager.updateReceiverAudio(this.id, 0.0f, 0.0f, 20000.0f);
+                } else if (browser != null) {
+                    SpatialBrowserKeyBridge.updateSpatialAudio(browser, 0.0f, 0.0f, 20000.0f);
+                }
+            }
+            return;
+        }
 
-        float targetGain = Math.clamp(
-            distGain * facingFactor * screenVolume * masterSoundVolume * lifeGain * renderDistGain * acoustics.gainFactor(),
-            0.0f, 1.0f
-        );
+        // Sound Physics Remastered acoustics (block occlusion, lowpass filtering, and attenuation)
+        SoundPhysicsBridge.Acoustics acoustics;
+        if (SoundPhysicsBridge.isSoundPhysicsLoaded()) {
+            double deX = eyePos.x - lastAcousticsEyeX;
+            double deY = eyePos.y - lastAcousticsEyeY;
+            double deZ = eyePos.z - lastAcousticsEyeZ;
+            double dpX = position.x - lastAcousticsPosX;
+            double dpY = position.y - lastAcousticsPosY;
+            double dpZ = position.z - lastAcousticsPosZ;
+            boolean moved = Double.isNaN(lastAcousticsEyeX)
+                || (deX * deX + deY * deY + deZ * deZ) > 0.0225
+                || (dpX * dpX + dpY * dpY + dpZ * dpZ) > 0.0225;
+            if (moved || (now - lastAcousticsEvalMs) >= 160L) {
+                cachedAcoustics = SoundPhysicsBridge.evaluate(this.position, eyePos, Minecraft.getInstance().level);
+                lastAcousticsEvalMs = now;
+                lastAcousticsEyeX = eyePos.x;
+                lastAcousticsEyeY = eyePos.y;
+                lastAcousticsEyeZ = eyePos.z;
+                lastAcousticsPosX = position.x;
+                lastAcousticsPosY = position.y;
+                lastAcousticsPosZ = position.z;
+            }
+            acoustics = cachedAcoustics;
+        } else {
+            acoustics = SoundPhysicsBridge.DEFAULT_ACOUSTICS;
+        }
+
+        float targetGain = Math.clamp(baseGain * acoustics.gainFactor(), 0.0f, 1.0f);
 
         // If screen has been muted and remains muted, sleep audio updates completely
-        if (targetGain <= 0.001f && lastSentAudioGain <= 0.001f) {
+        if (targetGain <= 0.001f && lastSentAudioGain <= 0.001f && !inCall) {
             lastAudioUpdateMs = now;
             return;
         }
@@ -617,15 +777,24 @@ public class SpatialScreen {
         double rightProj = (toCenterX * rightEarX + toCenterZ * rightEarZ) / Math.max(horizDist, 1.35);
         float targetPan = Math.clamp((float) rightProj, -1.0f, 1.0f);
 
+        if (inCall) {
+            SpatialCallManager.updateScreenSpatialAudio(this.id, targetGain, targetPan, targetCutoff);
+        }
+
         boolean changed = Math.abs(targetGain - lastSentAudioGain) >= 0.008f
             || Math.abs(targetPan - lastSentAudioPan) >= 0.015f
             || Math.abs(targetCutoff - lastSentAudioCutoff) >= 120.0f;
-        if (changed || (now - lastAudioUpdateMs) >= 750L) {
+        if (changed || (now - lastAudioUpdateMs) >= 5000L) {
             lastAudioUpdateMs = now;
             lastSentAudioGain = targetGain;
             lastSentAudioPan = targetPan;
             lastSentAudioCutoff = targetCutoff;
-            SpatialBrowserKeyBridge.updateSpatialAudio(browser, targetGain, targetPan, targetCutoff);
+            float browserGain = inCall ? 0.0f : targetGain;
+            if (isStreamViewer) {
+                SpatialStreamManager.updateReceiverAudio(this.id, browserGain, targetPan, targetCutoff);
+            } else if (browser != null) {
+                SpatialBrowserKeyBridge.updateSpatialAudio(browser, browserGain, targetPan, targetCutoff);
+            }
         }
     }
 
@@ -637,9 +806,12 @@ public class SpatialScreen {
     }
 
     public void updateTextInputFocus() {
-        if (browser == null) return;
+        if (browser == null || paintSkipActive) return;
         long now = System.currentTimeMillis();
-        if (now - lastFocusBridgeUpdate >= 600) {
+        if (SpatialManager.keyboardFocusedScreen != this && (now - this.lastWebClickAtMs) > 5000L) {
+            return;
+        }
+        if (now - lastFocusBridgeUpdate >= 900L) {
             lastFocusBridgeUpdate = now;
             SpatialBrowserKeyBridge.pollTextInputFocus(browser);
         }
@@ -792,7 +964,9 @@ public class SpatialScreen {
             Vec3 rawPos = eye.add(dir.scale(newDist));
             this.position = gridSnapEnabled ? snapVec3ToBlockGrid(rawPos, gridSubdivisions) : rawPos;
             this.dragDistance = newDist;
-            refreshFollowAnchorFromPlayer();
+            this.lastFollowTargetPos = null;
+        this.lastFollowEyePos = null;
+        refreshFollowAnchorFromPlayer();
             SpatialSessionManager.markDirty();
             com.example.spatialweb.network.SpatialClientNetworking.sendThrottledUpdateTransform(this);
         }
@@ -808,6 +982,8 @@ public class SpatialScreen {
         this.isFollowingFacing = false;
         this.followOffset = null;
         this.followFacingLocalOffset = null;
+        this.lastFollowTargetPos = null;
+        this.lastFollowEyePos = null;
     }
 
     public boolean isFullyClosed() {
@@ -844,6 +1020,35 @@ public class SpatialScreen {
         float u = (float) ((localX + halfW) / width);
         float v = (float) ((halfH - localY) / height);
 
+        if (SpatialCallManager.getIncomingRequest(this.id) != null
+            || SpatialCallManager.getOutgoingRequest(this.id) != null) {
+            CallBannerLayout bl = computeCallBannerLayout(1.0f);
+            double hitPad = 0.015 * getScaleFactor();
+            boolean incoming = SpatialCallManager.getIncomingRequest(this.id) != null;
+            if (incoming) {
+                if (localX >= -bl.pillHalfW() - bl.sideGap() - bl.sideBtnW() - hitPad
+                    && localX <= -bl.pillHalfW() - bl.sideGap() + hitPad
+                    && localY >= bl.btnY0() - hitPad && localY <= bl.btnY1() + hitPad) {
+                    return new RayHit(this, t, u, v, HitZone.CALL_REQ_ACCEPT_BTN);
+                }
+                if (localX >= bl.pillHalfW() + bl.sideGap() - hitPad
+                    && localX <= bl.pillHalfW() + bl.sideGap() + bl.sideBtnW() + hitPad
+                    && localY >= bl.btnY0() - hitPad && localY <= bl.btnY1() + hitPad) {
+                    return new RayHit(this, t, u, v, HitZone.CALL_REQ_DECLINE_BTN);
+                }
+            } else {
+                if (localX >= bl.pillHalfW() + bl.sideGap() - hitPad
+                    && localX <= bl.pillHalfW() + bl.sideGap() + bl.sideBtnW() + hitPad
+                    && localY >= bl.btnY0() - hitPad && localY <= bl.btnY1() + hitPad) {
+                    return new RayHit(this, t, u, v, HitZone.CALL_REQ_CANCEL_BTN);
+                }
+            }
+            if (Math.abs(localX) <= bl.pillHalfW() + hitPad
+                && localY >= bl.pillY0() - hitPad && localY <= bl.pillY1() + hitPad) {
+                return new RayHit(this, t, u, v, HitZone.CALL_REQ_POPUP);
+            }
+        }
+
         if (t <= HANDLE_POPUP_DISTANCE) {
             HitZone handleZone = classifyHandleZone(localX, localY, handleHalfW, handleHalfH);
             if (handleZone != HitZone.NONE) {
@@ -864,6 +1069,21 @@ public class SpatialScreen {
                 return new RayHit(this, t, u, v, HitZone.FRAME_MARGIN);
             }
             return null;
+        }
+
+        if (SpatialCallManager.isScreenInCall(this.id)) {
+            if (v >= SpatialCallManager.CTRL_BAR_V_MIN && v <= SpatialCallManager.CTRL_BAR_V_MAX) {
+                if (u >= SpatialCallManager.CAM_BTN_U_MIN && u <= SpatialCallManager.CAM_BTN_U_MAX) {
+                    return new RayHit(this, t, u, v, HitZone.CALL_CAM_BTN);
+                }
+                if (u >= SpatialCallManager.MIC_BTN_U_MIN && u <= SpatialCallManager.MIC_BTN_U_MAX) {
+                    return new RayHit(this, t, u, v, HitZone.CALL_MIC_BTN);
+                }
+                if (u >= SpatialCallManager.END_BTN_U_MIN && u <= SpatialCallManager.END_BTN_U_MAX) {
+                    return new RayHit(this, t, u, v, HitZone.CALL_END_BTN);
+                }
+            }
+            return new RayHit(this, t, u, v, HitZone.CALL_OVERLAY);
         }
 
         return new RayHit(this, t, u, v, HitZone.WEB);
@@ -893,7 +1113,8 @@ public class SpatialScreen {
         boolean canShowHandles = !isClosing && screenLifeProgress > 0.65f;
         boolean nearBar = false;
         boolean nearMinBar = isMinimized;
-        boolean[] nearCorner = new boolean[4];
+        boolean[] nearCorner = nearCornerScratch;
+        java.util.Arrays.fill(nearCorner, false);
 
         if (canShowHandles) {
             if (!isMinimized) {
@@ -977,6 +1198,36 @@ public class SpatialScreen {
         minimizeBarHoverProgress = approach(
             minimizeBarHoverProgress,
             activeOrHoveredZone == HitZone.MINIMIZE_BAR ? 1.0f : 0.0f,
+            dt * hoverSpeed
+        );
+        callCamHoverProgress = approach(
+            callCamHoverProgress,
+            activeOrHoveredZone == HitZone.CALL_CAM_BTN ? 1.0f : 0.0f,
+            dt * hoverSpeed
+        );
+        callMicHoverProgress = approach(
+            callMicHoverProgress,
+            activeOrHoveredZone == HitZone.CALL_MIC_BTN ? 1.0f : 0.0f,
+            dt * hoverSpeed
+        );
+        callEndHoverProgress = approach(
+            callEndHoverProgress,
+            activeOrHoveredZone == HitZone.CALL_END_BTN ? 1.0f : 0.0f,
+            dt * hoverSpeed
+        );
+        callReqAcceptHoverProgress = approach(
+            callReqAcceptHoverProgress,
+            activeOrHoveredZone == HitZone.CALL_REQ_ACCEPT_BTN ? 1.0f : 0.0f,
+            dt * hoverSpeed
+        );
+        callReqDeclineHoverProgress = approach(
+            callReqDeclineHoverProgress,
+            activeOrHoveredZone == HitZone.CALL_REQ_DECLINE_BTN ? 1.0f : 0.0f,
+            dt * hoverSpeed
+        );
+        callReqCancelHoverProgress = approach(
+            callReqCancelHoverProgress,
+            activeOrHoveredZone == HitZone.CALL_REQ_CANCEL_BTN ? 1.0f : 0.0f,
             dt * hoverSpeed
         );
         cornerHoverProgress[0] = approach(
@@ -1134,6 +1385,8 @@ public class SpatialScreen {
         this.isFollowingFacing = false;
         this.followOffset = null;
         this.followFacingLocalOffset = null;
+        this.lastFollowTargetPos = null;
+        this.lastFollowEyePos = null;
         if (wasFollowing) {
             restoreAfterFollowStop();
         }
@@ -1219,7 +1472,9 @@ public class SpatialScreen {
         this.preFollowRollDeg = 0.0f;
         updateRotationFromAngles();
         if (this.isFollowingFacing) {
-            refreshFollowAnchorFromPlayer();
+            this.lastFollowTargetPos = null;
+        this.lastFollowEyePos = null;
+        refreshFollowAnchorFromPlayer();
         }
         SpatialSessionManager.markDirty();
         com.example.spatialweb.network.SpatialClientNetworking.sendUpdateTransform(this);
@@ -1264,7 +1519,9 @@ public class SpatialScreen {
             Vec3 hit = rayOrigin.add(rayDir.scale(dragDistance));
             Vec3 rawPos = hit.add(moveGrabOffset == null ? Vec3.ZERO : moveGrabOffset);
             this.position = gridSnapEnabled ? snapVec3ToBlockGrid(rawPos, gridSubdivisions) : rawPos;
-            refreshFollowAnchorFromPlayer();
+            this.lastFollowTargetPos = null;
+        this.lastFollowEyePos = null;
+        refreshFollowAnchorFromPlayer();
         } else if (activeResizeCorner != HitZone.NONE && resizeAnchor != null) {
             Vector3f n = normalVec;
             double denom = rayDir.x * n.x + rayDir.y * n.y + rayDir.z * n.z;
@@ -1307,7 +1564,9 @@ public class SpatialScreen {
                         r.z * (signX * targetW * 0.5) + u.z * (signY * targetH * 0.5)
                     );
 
-                    refreshFollowAnchorFromPlayer();
+                    this.lastFollowTargetPos = null;
+        this.lastFollowEyePos = null;
+        refreshFollowAnchorFromPlayer();
 
                     syncBrowserSizeThrottled(false);
                 }
@@ -1315,10 +1574,122 @@ public class SpatialScreen {
         }
     }
 
+    private static int clampEven(int value, int min, int max) {
+        int clamped = Math.clamp(value, min, max);
+        if ((clamped & 1) != 0 && clamped < max) {
+            clamped++;
+        }
+        return clamped;
+    }
+
+    private static int snapTo16(int value, int min, int max) {
+        int snapped = ((value + 8) / 16) * 16;
+        return clampEven(snapped, min, max);
+    }
+
+    public int computeSizeAwareBaseHeight(BrowserResolutionMode tier) {
+        BrowserResolutionMode safeTier = (tier != null && tier != BrowserResolutionMode.CUSTOM) ? tier : BrowserResolutionMode.MEDIUM;
+        double diag = Math.hypot(Math.max(0.35, this.width), Math.max(0.35, this.height));
+        double sizeFactor = Math.clamp(Math.pow(diag / DEFAULT_SCREEN_DIAGONAL, 0.55), 0.50, 1.55);
+        int scaled = (int) Math.round(safeTier.targetHeight * sizeFactor);
+        return snapTo16(scaled, MIN_BROWSER_HEIGHT, AUTO_MAX_HEIGHT);
+    }
+
+    public int computeTargetBrowserWidth() {
+        if (this.browserResMode == BrowserResolutionMode.CUSTOM) {
+            return Math.clamp(this.customBrowserWidth, MIN_BROWSER_WIDTH, MAX_BROWSER_WIDTH);
+        }
+        BrowserResolutionMode safeMode = this.browserResMode != null ? this.browserResMode : BrowserResolutionMode.MEDIUM;
+        int targetH = this.autoResolutionEnabled ? computeSizeAwareBaseHeight(safeMode) : safeMode.targetHeight;
+        float aspect = this.width / Math.max(0.1f, this.height);
+        return this.autoResolutionEnabled
+            ? snapTo16(Math.round(targetH * aspect), MIN_BROWSER_WIDTH, AUTO_MAX_WIDTH)
+            : clampEven(Math.round(targetH * aspect), MIN_BROWSER_WIDTH, MAX_BROWSER_WIDTH);
+    }
+
+    public int computeTargetBrowserHeight() {
+        if (this.browserResMode == BrowserResolutionMode.CUSTOM) {
+            return Math.clamp(this.customBrowserHeight, MIN_BROWSER_HEIGHT, MAX_BROWSER_HEIGHT);
+        }
+        BrowserResolutionMode safeMode = this.browserResMode != null ? this.browserResMode : BrowserResolutionMode.MEDIUM;
+        int targetH = this.autoResolutionEnabled ? computeSizeAwareBaseHeight(safeMode) : safeMode.targetHeight;
+        int maxH = this.autoResolutionEnabled ? AUTO_MAX_HEIGHT : MAX_BROWSER_HEIGHT;
+        return Math.clamp(targetH, MIN_BROWSER_HEIGHT, maxH);
+    }
+
+    public int getAutoTierHeight(BrowserResolutionMode tier, int step) {
+        int baseH = computeSizeAwareBaseHeight(tier);
+        int clampedStep = Math.clamp(step, 0, 2);
+        double distFactor = switch (clampedStep) {
+            case 0 -> 1.0;
+            case 1 -> 0.75;
+            default -> 0.55;
+        };
+        return snapTo16((int) Math.round(baseH * distFactor), MIN_BROWSER_HEIGHT, AUTO_MAX_HEIGHT);
+    }
+
+    public void setBrowserResolutionPreset(BrowserResolutionMode mode) {
+        BrowserResolutionMode nextMode = (mode != null ? mode : BrowserResolutionMode.MEDIUM);
+        if (nextMode == BrowserResolutionMode.CUSTOM) {
+            nextMode = BrowserResolutionMode.MEDIUM;
+        }
+        this.browserResMode = nextMode;
+        this.customBrowserWidth = computeTargetBrowserWidth();
+        this.customBrowserHeight = computeTargetBrowserHeight();
+        this.currentAutoTier = -1;
+        this.lastAutoResizeMs = 0L;
+        this.lastAdaptiveCheckMs = 0L;
+        syncBrowserSizeThrottled(true);
+        SpatialManager.setLocalScreenResolution(this.id, this.browserResMode, this.customBrowserWidth, this.customBrowserHeight, this.autoResolutionEnabled);
+        SpatialSessionManager.markDirty();
+    }
+
+    public void setAutoResolutionEnabled(boolean enabled) {
+        this.autoResolutionEnabled = enabled;
+        if (enabled && this.browserResMode == BrowserResolutionMode.CUSTOM) {
+            this.browserResMode = BrowserResolutionMode.MEDIUM;
+        }
+        this.currentAutoTier = -1;
+        this.lastAutoResizeMs = 0L;
+        this.lastAdaptiveCheckMs = 0L;
+        syncBrowserSizeThrottled(true);
+        SpatialManager.setLocalScreenResolution(this.id, this.browserResMode, this.customBrowserWidth, this.customBrowserHeight, this.autoResolutionEnabled);
+        SpatialSessionManager.markDirty();
+    }
+
+    public void setCustomBrowserResolution(int targetW, int targetH) {
+        this.autoResolutionEnabled = false;
+        this.browserResMode = BrowserResolutionMode.CUSTOM;
+        this.customBrowserWidth = Math.clamp(targetW, MIN_BROWSER_WIDTH, MAX_BROWSER_WIDTH);
+        this.customBrowserHeight = Math.clamp(targetH, MIN_BROWSER_HEIGHT, MAX_BROWSER_HEIGHT);
+        this.currentAutoTier = -1;
+        syncBrowserSizeThrottled(true);
+        SpatialManager.setLocalScreenResolution(this.id, this.browserResMode, this.customBrowserWidth, this.customBrowserHeight, false);
+        SpatialSessionManager.markDirty();
+    }
+
+    private void applyBrowserDimensions(int pxW, int pxH, long now) {
+        if (this.browser == null) return;
+        int oldW = this.lastBrowserWidth;
+        int oldH = this.lastBrowserHeight;
+        this.lastBrowserWidth = pxW;
+        this.lastBrowserHeight = pxH;
+        this.lastBrowserResizeAtMs = now;
+        this.browser.resize(pxW, pxH);
+        if (this.lockedCursorX >= 0.0 && oldW > 0) {
+            this.lockedCursorX = Math.clamp(this.lockedCursorX * (pxW / (double) oldW), 0.0, Math.max(0, pxW - 1));
+        }
+        if (this.lockedCursorY >= 0.0 && oldH > 0) {
+            this.lockedCursorY = Math.clamp(this.lockedCursorY * (pxH / (double) oldH), 0.0, Math.max(0, pxH - 1));
+        }
+        this.lastMouseX = Integer.MIN_VALUE;
+        this.lastMouseY = Integer.MIN_VALUE;
+    }
+
     public void syncBrowserSizeThrottled(boolean force) {
         if (this.browser == null) return;
-        int pxW = Math.max(120, Math.min(3840, (int) (width * PIXELS_PER_UNIT)));
-        int pxH = Math.max(80, Math.min(2160, (int) (height * PIXELS_PER_UNIT)));
+        int pxW = computeTargetBrowserWidth();
+        int pxH = computeTargetBrowserHeight();
         if (pxW == lastBrowserWidth && pxH == lastBrowserHeight) return;
 
         long now = System.currentTimeMillis();
@@ -1329,19 +1700,129 @@ public class SpatialScreen {
                 return;
             }
         }
-        this.lastBrowserWidth = pxW;
-        this.lastBrowserHeight = pxH;
-        this.lastBrowserResizeAtMs = now;
-        this.browser.resize(pxW, pxH);
+        applyBrowserDimensions(pxW, pxH, now);
+    }
+
+    public void updateAdaptivePerformance(
+        Vec3 eyePos,
+        Vec3 lookVec,
+        String currentDim,
+        double maxRenderDist,
+        boolean isHovered,
+        boolean isFocused,
+        double emaFrameMs,
+        int activeScreenCount,
+        boolean windowActive,
+        boolean windowIconified
+    ) {
+        boolean sameDim = currentDim == null || this.dimension == null || currentDim.equals(this.dimension);
+        double dist = Math.sqrt(this.position.distanceToSqr(eyePos));
+        boolean inCall = SpatialCallManager.isScreenInCall(this.id);
+        boolean hidden = !sameDim || this.isMinimized || inCall || dist > maxRenderDist + 4.0;
+        this.paintSkipActive = this.isClosing || hidden || (windowIconified && !this.isStreamBroadcasting);
+
+        long now = System.currentTimeMillis();
+        boolean windowFocusChanged = windowActive != this.lastWindowActive;
+        if (windowFocusChanged) {
+            this.lastWindowActive = windowActive;
+        }
+        if (!windowFocusChanged && (now - this.lastAdaptiveCheckMs < 150L)) {
+            return;
+        }
+        this.lastAdaptiveCheckMs = now;
+
+        if (this.browser == null && this.browserInitDeferred && !this.isClosing && !this.isStreamViewer && sameDim && !this.isMinimized && dist <= maxRenderDist + 8.0) {
+            this.browserInitDeferred = false;
+            initBrowser(false);
+            return;
+        }
+        if (this.browser == null || this.isClosing) {
+            return;
+        }
+
+        boolean behindCam = false;
+        if (!isHovered && !isFocused && dist > 3.5 && dist > 1e-4) {
+            double invD = 1.0 / dist;
+            double dot = ((this.position.x - eyePos.x) * lookVec.x
+                + (this.position.y - eyePos.y) * lookVec.y
+                + (this.position.z - eyePos.z) * lookVec.z) * invD;
+            behindCam = dot < -0.25;
+        }
+
+        boolean recentlyClicked = (now - this.lastWebClickAtMs) < 3500L;
+        int desiredFps;
+        if (hidden || (windowIconified && !this.isStreamBroadcasting)) {
+            desiredFps = 1;
+        } else if (!windowActive && !this.isStreamBroadcasting) {
+            desiredFps = 2;
+        } else if (this.isPointerLocked || ((isFocused || recentlyClicked) && emaFrameMs < 22.0)) {
+            desiredFps = 60;
+        } else if (this.isStreamBroadcasting || isFocused || isHovered || (now - this.lastWebClickAtMs) < 6000L) {
+            desiredFps = 30;
+        } else if (behindCam || dist > 18.0) {
+            desiredFps = 5;
+        } else if (dist <= 8.0) {
+            desiredFps = emaFrameMs > 24.0 ? 15 : 24;
+        } else {
+            desiredFps = 12;
+        }
+        if (desiredFps != this.lastAppliedBrowserFps) {
+            this.lastAppliedBrowserFps = desiredFps;
+            SpatialBrowserKeyBridge.setBrowserFrameRate(this.browser, desiredFps);
+        }
+
+        if (!this.autoResolutionEnabled
+            || this.browserResMode == BrowserResolutionMode.CUSTOM
+            || hidden
+            || behindCam
+            || !windowActive
+            || windowIconified
+            || this.isStreamViewer
+            || this.isStreamBroadcasting
+            || this.isPointerLocked
+            || this.isDraggingMove
+            || this.activeResizeCorner != HitZone.NONE) {
+            return;
+        }
+
+        double diag = Math.hypot(Math.max(0.35, this.width), Math.max(0.35, this.height));
+        double sizeScale = Math.clamp(diag / DEFAULT_SCREEN_DIAGONAL, 0.70, 2.50);
+        int tier;
+        if (isHovered || isFocused || dist <= (this.currentAutoTier > 0 ? 9.0 : 11.0) * sizeScale) {
+            tier = 0;
+        } else if (dist <= (this.currentAutoTier > 1 ? 17.0 : 19.5) * sizeScale) {
+            tier = 1;
+        } else {
+            tier = 2;
+        }
+        if (emaFrameMs > 34.0 || activeScreenCount >= 6) {
+            tier = Math.min(2, tier + 1);
+        }
+
+        int targetH = getAutoTierHeight(this.browserResMode, tier);
+        float aspect = this.width / Math.max(0.1f, this.height);
+        int targetW = snapTo16(Math.round(targetH * aspect), MIN_BROWSER_WIDTH, AUTO_MAX_WIDTH);
+        boolean upscaling = (targetW > this.lastBrowserWidth || targetH > this.lastBrowserHeight);
+        long minCooldownMs = upscaling ? 200L : 900L;
+        if ((targetW != this.lastBrowserWidth || targetH != this.lastBrowserHeight)
+            && (this.currentAutoTier < 0 || (now - this.lastAutoResizeMs) >= minCooldownMs)) {
+            this.currentAutoTier = tier;
+            this.lastAutoResizeMs = now;
+            applyBrowserDimensions(targetW, targetH, now);
+        }
     }
 
     public void beginMove(Vec3 hitPoint) {
         isDraggingMove = true;
         moveGrabOffset = position.subtract(hitPoint);
+        this.lastFollowTargetPos = null;
+        this.lastFollowEyePos = null;
     }
 
     public void beginResize(HitZone corner, Vec3 hitPoint) {
         this.activeResizeCorner = corner;
+        this.lastFollowTargetPos = null;
+        this.lastFollowEyePos = null;
         int signX = (corner == HitZone.CORNER_TR || corner == HitZone.CORNER_BR) ? 1 : -1;
         int signY = (corner == HitZone.CORNER_TL || corner == HitZone.CORNER_TR) ? 1 : -1;
 
@@ -1384,8 +1865,13 @@ public class SpatialScreen {
         resizeGrabOffset = null;
         moveGrabOffset = null;
         if (wasResizing) {
+            this.currentAutoTier = -1;
+            this.lastAutoResizeMs = 0L;
+            this.lastAdaptiveCheckMs = 0L;
             syncBrowserSizeThrottled(true);
         }
+        this.lastFollowTargetPos = null;
+        this.lastFollowEyePos = null;
         refreshFollowAnchorFromPlayer();
         SpatialSessionManager.markDirty();
         com.example.spatialweb.network.SpatialClientNetworking.sendThrottledUpdateTransform(this);
@@ -1408,6 +1894,8 @@ public class SpatialScreen {
     }
 
     public void refreshFollowAnchorFromPlayer() {
+        this.lastFollowTargetPos = null;
+        this.lastFollowEyePos = null;
         if (!this.isFollowingPlayer) {
             return;
         }
@@ -1425,10 +1913,13 @@ public class SpatialScreen {
         this.isFollowingPlayer = !this.isFollowingPlayer;
         this.isFollowingFacing = false;
         this.followFacingLocalOffset = null;
+        this.lastFollowTargetPos = null;
+        this.lastFollowEyePos = null;
         if (this.isFollowingPlayer) {
             Minecraft client = Minecraft.getInstance();
             if (client.player != null) {
-                this.followOffset = this.position.subtract(client.player.position());
+                float pt = client.getDeltaTracker().getGameTimeDeltaPartialTick(true);
+                this.followOffset = this.position.subtract(client.player.getPosition(pt));
             }
         } else {
             this.followOffset = null;
@@ -1439,6 +1930,8 @@ public class SpatialScreen {
     }
 
     public void toggleFollowFacingMode() {
+        this.lastFollowTargetPos = null;
+        this.lastFollowEyePos = null;
         if (this.isFollowingPlayer && this.isFollowingFacing) {
             this.isFollowingPlayer = false;
             this.isFollowingFacing = false;
@@ -1466,10 +1959,14 @@ public class SpatialScreen {
     }
 
     public void updateFollow(Vec3 playerPos, float dt) {
-        updateFollow(playerPos, playerPos.add(0.0, 1.62, 0.0), 0.0f, 0.0f, dt);
+        updateFollow(playerPos, playerPos.add(0.0, 1.62, 0.0), 0.0f, 0.0f, dt, true);
     }
 
     public void updateFollow(Vec3 playerPos, Vec3 eyePos, float playerYaw, float playerPitch, float dt) {
+        updateFollow(playerPos, eyePos, playerYaw, playerPitch, dt, true);
+    }
+
+    public void updateFollow(Vec3 playerPos, Vec3 eyePos, float playerYaw, float playerPitch, float dt, boolean localPlayer) {
         if (!isFollowingPlayer || isClosing || isDraggingMove || activeResizeCorner != HitZone.NONE) {
             return;
         }
@@ -1489,18 +1986,23 @@ public class SpatialScreen {
             Quaternionf targetRot = new Quaternionf(playerBasis).mul(followFacingRelRot);
 
             double distSq = this.position.distanceToSqr(targetPos);
-            if (distSq > 1024.0) {
+            if (distSq > 256.0 || (localPlayer && this.lastFollowEyePos == null)) {
                 this.position = targetPos;
                 this.rotation.set(targetRot);
+                this.lastFollowEyePos = eyePos;
+            } else if (localPlayer) {
+                // Feed-forward player translation 1:1 so fast flight/dashing has zero lag or tether jitter;
+                // smoothly damp only the orbital/rotational offset
+                Vec3 eyeDelta = eyePos.subtract(this.lastFollowEyePos);
+                Vec3 carried = this.position.add(eyeDelta);
+                double rotLerp = 1.0 - Math.exp(-20.0 * dt);
+                this.position = carried.lerp(targetPos, rotLerp);
+                this.rotation.nlerp(targetRot, (float) rotLerp);
+                this.lastFollowEyePos = eyePos;
             } else {
-                double posLerp = 1.0 - Math.exp(-9.0 * dt);
-                this.position = new Vec3(
-                    this.position.x + (targetPos.x - this.position.x) * posLerp,
-                    this.position.y + (targetPos.y - this.position.y) * posLerp,
-                    this.position.z + (targetPos.z - this.position.z) * posLerp
-                );
-                float rotLerp = (float) (1.0 - Math.exp(-8.5 * dt));
-                this.rotation.nlerp(targetRot, rotLerp);
+                double lerp = 1.0 - Math.exp(-16.0 * dt);
+                this.position = this.position.lerp(targetPos, lerp);
+                this.rotation.nlerp(targetRot, (float) lerp);
             }
 
             this.rotation.transform(1.0f, 0.0f, 0.0f, this.rightVec);
@@ -1521,19 +2023,23 @@ public class SpatialScreen {
         Vec3 targetPos = playerPos.add(followOffset);
         double distSq = this.position.distanceToSqr(targetPos);
 
-        // Immediate snap on large teleports / dimension travel
-        if (distSq > 1024.0) {
+        // Immediate snap on large teleports / dimension travel or first frame
+        if (distSq > 256.0 || (localPlayer && this.lastFollowTargetPos == null)) {
             this.position = targetPos;
+            this.lastFollowTargetPos = targetPos;
             return;
         }
 
-        // Smooth glide following the player's world position (frame-rate independent exponential damping)
-        double posLerp = 1.0 - Math.exp(-10.0 * dt);
-        this.position = new Vec3(
-            this.position.x + (targetPos.x - this.position.x) * posLerp,
-            this.position.y + (targetPos.y - this.position.y) * posLerp,
-            this.position.z + (targetPos.z - this.position.z) * posLerp
-        );
+        if (localPlayer) {
+            // Feed-forward player displacement 1:1 so high-speed movement has zero jitter
+            Vec3 moveDelta = targetPos.subtract(this.lastFollowTargetPos);
+            Vec3 carried = this.position.add(moveDelta);
+            double settle = 1.0 - Math.exp(-18.0 * dt);
+            this.position = carried.lerp(targetPos, settle);
+            this.lastFollowTargetPos = targetPos;
+        } else {
+            this.position = this.position.lerp(targetPos, 1.0 - Math.exp(-16.0 * dt));
+        }
         // Preserves player's custom orientation - does not follow camera look vector
     }
 
@@ -1549,15 +2055,28 @@ public class SpatialScreen {
     }
 
     public int toBrowserX(float u) {
-        return (int) (u * width * PIXELS_PER_UNIT);
+        int bw = getBrowserWidth();
+        return Math.clamp((int) (u * bw), 0, Math.max(0, bw - 1));
     }
 
     public int toBrowserY(float v) {
-        return (int) (v * height * PIXELS_PER_UNIT);
+        int bh = getBrowserHeight();
+        return Math.clamp((int) (v * bh), 0, Math.max(0, bh - 1));
+    }
+
+    public int getBrowserWidth() {
+        return lastBrowserWidth > 0 ? lastBrowserWidth : computeTargetBrowserWidth();
+    }
+
+    public int getBrowserHeight() {
+        return lastBrowserHeight > 0 ? lastBrowserHeight : computeTargetBrowserHeight();
     }
 
     public void close() {
         this.isClosing = true;
+        if (SpatialCallManager.isScreenInCall(this.id)) {
+            SpatialCallManager.leaveCall(this);
+        }
         if (voiceMicMode != VoiceMicMode.OFF) {
             SpatialVoiceMicBridge.onScreenClosed(this);
         }
@@ -1571,7 +2090,16 @@ public class SpatialScreen {
             SpatialStreamManager.stopReceiving(this);
         }
         if (browser != null) {
-            try { browser.close(); } catch (Throwable ignored) {}
+            try { SpatialBrowserKeyBridge.executeJavaScript(browser, "window.onbeforeunload=null;", "spatialweb://close"); } catch (Throwable ignored) {}
+            try { SpatialBrowserKeyBridge.loadUrl(browser, "about:blank"); } catch (Throwable ignored) {}
+            try { browser.setFocus(false); } catch (Throwable ignored) {}
+            try {
+                java.lang.reflect.Method closeForce = browser.getClass().getMethod("close", boolean.class);
+                closeForce.setAccessible(true);
+                closeForce.invoke(browser, true);
+            } catch (Throwable ignored) {
+                try { browser.close(); } catch (Throwable ignored2) {}
+            }
             browser = null;
         }
         if (streamTextureView != null) {

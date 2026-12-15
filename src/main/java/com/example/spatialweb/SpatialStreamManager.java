@@ -38,6 +38,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -53,11 +55,29 @@ public final class SpatialStreamManager {
 
     private static final Map<UUID, StreamBroadcaster> BROADCASTERS = new ConcurrentHashMap<>();
     private static final Map<UUID, StreamReceiver> RECEIVERS = new ConcurrentHashMap<>();
-    private static final ExecutorService ENCODE_POOL = Executors.newFixedThreadPool(4, r -> {
-        Thread t = new Thread(r, "SpatialStream-Encoder");
-        t.setDaemon(true);
-        return t;
-    });
+    private static final ExecutorService ENCODE_POOL = newTimedPool(2, "SpatialStream-Encoder");
+    private static final ExecutorService DECODE_POOL = newTimedPool(1, "SpatialStream-Decoder");
+
+    private static ExecutorService newTimedPool(int threads, String name) {
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
+            threads,
+            threads,
+            15L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(),
+            r -> {
+                Thread t = new Thread(r, name);
+                t.setDaemon(true);
+                return t;
+            }
+        );
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
+
+    public static boolean hasActiveBroadcasters() {
+        return !BROADCASTERS.isEmpty();
+    }
 
     private static final byte[] FALLBACK_PNG = new byte[] {
         (byte)137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
@@ -78,8 +98,11 @@ public final class SpatialStreamManager {
         stopBroadcasting(screen);
 
         try {
-            StreamBroadcaster broadcaster = new StreamBroadcaster(screen);
-            broadcaster.start();
+            boolean useRelay = com.example.spatialweb.network.SpatialClientNetworking.isServerAvailable();
+            StreamBroadcaster broadcaster = new StreamBroadcaster(screen, useRelay);
+            if (!useRelay) {
+                broadcaster.start();
+            }
             BROADCASTERS.put(screen.getId(), broadcaster);
             screen.isStreamBroadcasting = true;
             screen.isStreamViewer = false;
@@ -88,8 +111,14 @@ public final class SpatialStreamManager {
                 screen.originalWebUrl = cur;
             }
 
-            String streamUrl = "spatialstream://" + broadcaster.getHostIp() + ":" + broadcaster.getPort() + "/stream";
-            System.out.println("[SpatialStream] Started 30+ FPS stream broadcast at " + streamUrl);
+            String streamUrl = useRelay
+                ? ("spatialstream://relay/" + screen.getId())
+                : ("spatialstream://" + broadcaster.getHostIp() + ":" + broadcaster.getPort() + "/stream");
+            System.out.println("[SpatialStream] Started " + (useRelay ? "server-relayed" : "30+ FPS LAN") + " stream broadcast at " + streamUrl);
+
+            if (screen.browser != null) {
+                SpatialBrowserKeyBridge.setBroadcastAudioCapture(screen.browser, true);
+            }
 
             // Seed initial frame via createScreenshot without forcing a heavy DOM resize
             if (screen.browser != null) {
@@ -129,9 +158,52 @@ public final class SpatialStreamManager {
             b.stop();
         }
         screen.isStreamBroadcasting = false;
+        if (screen.browser != null) {
+            SpatialBrowserKeyBridge.setBroadcastAudioCapture(screen.browser, false);
+        }
         if (!screen.isClosing && !screen.isFullyClosed() && screen.currentUrl != null && screen.currentUrl.startsWith("spatialstream://")) {
             screen.loadUrl(screen.originalWebUrl != null ? screen.originalWebUrl : "https://www.google.com", true);
         }
+    }
+
+    public static boolean isCefBrowserBroadcasting(Object cefBrowser) {
+        if (BROADCASTERS.isEmpty() || cefBrowser == null) return false;
+        for (StreamBroadcaster b : BROADCASTERS.values()) {
+            if (matchesCefBrowser(b.screen, cefBrowser)) return true;
+        }
+        return false;
+    }
+
+    public static void onBrowserAudio(Object cefBrowser, byte[] pcmBytes) {
+        if (BROADCASTERS.isEmpty() || cefBrowser == null || pcmBytes == null || pcmBytes.length == 0) return;
+        for (StreamBroadcaster b : BROADCASTERS.values()) {
+            if (matchesCefBrowser(b.screen, cefBrowser)) {
+                b.broadcastAudio(pcmBytes);
+                break;
+            }
+        }
+    }
+
+    public static void onRelayPacket(UUID screenId, byte kind, byte[] data) {
+        if (screenId == null || data == null || data.length == 0) return;
+        StreamReceiver r = RECEIVERS.get(screenId);
+        if (r != null) {
+            r.onRelayPacket(kind, data);
+        }
+    }
+
+    public static void updateReceiverAudio(UUID screenId, float gain, float pan, float cutoff) {
+        if (screenId == null) return;
+        StreamReceiver r = RECEIVERS.get(screenId);
+        if (r != null) {
+            r.updateAudioParams(gain, pan, cutoff);
+        }
+    }
+
+    private static boolean matchesCefBrowser(SpatialScreen screen, Object cefBrowser) {
+        if (screen == null || screen.browser == null || cefBrowser == null) return false;
+        if (screen.browser == cefBrowser) return true;
+        return SpatialBrowserKeyBridge.getCefBrowser(screen.browser) == cefBrowser;
     }
 
     public static void onBrowserFrame(MCEFBrowser browser, ByteBuffer buffer, int width, int height) {
@@ -254,9 +326,25 @@ public final class SpatialStreamManager {
 
         private final CopyOnWriteArrayList<StreamClient> activeClients = new CopyOnWriteArrayList<>();
 
-        public StreamBroadcaster(SpatialScreen screen) {
+        private static class AudioClient {
+            final ArrayBlockingQueue<byte[]> queue = new ArrayBlockingQueue<>(32);
+            volatile boolean open = true;
+
+            void pushAudio(byte[] pcm) {
+                if (!open) return;
+                while (!queue.offer(pcm)) {
+                    queue.poll();
+                }
+            }
+        }
+
+        private final CopyOnWriteArrayList<AudioClient> audioClients = new CopyOnWriteArrayList<>();
+        private final boolean relayMode;
+
+        public StreamBroadcaster(SpatialScreen screen, boolean relayMode) {
             this.screen = screen;
-            this.hostIp = resolveHostIp();
+            this.relayMode = relayMode;
+            this.hostIp = relayMode ? "relay" : resolveHostIp();
         }
 
         public void setInitialScreenshot(BufferedImage img) {
@@ -264,6 +352,18 @@ public final class SpatialStreamManager {
             ENCODE_POOL.submit(() -> {
                 if (this.latestPngBytes != null) return;
                 try {
+                    if (relayMode) {
+                        byte[] jpeg = FastJpegEncoder.encodeBufferedImage(img);
+                        if (jpeg != null && jpeg.length > 0 && jpeg.length <= 256 * 1024 && this.latestPngBytes == null) {
+                            this.latestPngBytes = jpeg;
+                            com.example.spatialweb.network.SpatialClientNetworking.sendStreamRelay(
+                                screen.getId(),
+                                com.example.spatialweb.network.SpatialStreamC2SPayload.KIND_VIDEO_JPEG,
+                                jpeg
+                            );
+                        }
+                        return;
+                    }
                     ByteArrayOutputStream baos = new ByteArrayOutputStream();
                     ImageIO.write(img, "png", baos);
                     byte[] png = baos.toByteArray();
@@ -339,6 +439,30 @@ public final class SpatialStreamManager {
                 }
             });
 
+            server.createContext("/audio", exchange -> {
+                exchange.getResponseHeaders().set("Content-Type", "application/octet-stream");
+                exchange.getResponseHeaders().set("Cache-Control", "no-cache, private, no-transform");
+                exchange.sendResponseHeaders(200, 0);
+
+                BufferedOutputStream os = new BufferedOutputStream(exchange.getResponseBody(), 16384);
+                AudioClient client = new AudioClient();
+                audioClients.add(client);
+                try {
+                    while (running && client.open) {
+                        byte[] pcm = client.queue.poll(500, TimeUnit.MILLISECONDS);
+                        if (pcm != null && pcm.length > 0) {
+                            os.write(pcm);
+                            os.flush();
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    client.open = false;
+                    audioClients.remove(client);
+                    try { os.close(); } catch (Throwable ignored) {}
+                }
+            });
+
             server.setExecutor(Executors.newCachedThreadPool(r -> {
                 Thread t = new Thread(r, "SpatialStream-Http");
                 t.setDaemon(true);
@@ -359,6 +483,28 @@ public final class SpatialStreamManager {
                 client.open = false;
             }
             activeClients.clear();
+            for (AudioClient client : audioClients) {
+                client.open = false;
+            }
+            audioClients.clear();
+        }
+
+        public void broadcastAudio(byte[] pcm) {
+            if (!running || pcm == null || pcm.length == 0) return;
+            if (relayMode) {
+                if (pcm.length <= 32768) {
+                    com.example.spatialweb.network.SpatialClientNetworking.sendStreamRelay(
+                        screen.getId(),
+                        com.example.spatialweb.network.SpatialStreamC2SPayload.KIND_AUDIO_PCM,
+                        pcm
+                    );
+                }
+                return;
+            }
+            if (audioClients.isEmpty()) return;
+            for (AudioClient client : audioClients) {
+                client.pushAudio(pcm);
+            }
         }
 
         public String getHostIp() {
@@ -378,7 +524,8 @@ public final class SpatialStreamManager {
         public void onFrame(ByteBuffer buffer, int width, int height) {
             if (!running) return;
             long now = System.currentTimeMillis();
-            if (now - lastCaptureMs < 28) { // Target ~35 FPS smooth streaming
+            long minIntervalMs = relayMode ? 65 : 28; // ~15 FPS over server relay, ~35 FPS over LAN
+            if (now - lastCaptureMs < minIntervalMs) {
                 return;
             }
             if (!encodingInFlight.compareAndSet(false, true)) {
@@ -403,13 +550,30 @@ public final class SpatialStreamManager {
 
             ENCODE_POOL.submit(() -> {
                 try {
-                    byte[] png = FastPngEncoder.encode(rawBytes, width, height);
-                    if (png != null && png.length > 0) {
-                        synchronized (seqLock) {
-                            if (seq >= latestDeliveredSeq) {
-                                latestDeliveredSeq = seq;
-                                this.latestPngBytes = png;
-                                broadcastFrame(png);
+                    if (relayMode) {
+                        byte[] jpeg = FastJpegEncoder.encode(rawBytes, width, height);
+                        if (jpeg != null && jpeg.length > 0 && jpeg.length <= 256 * 1024) {
+                            synchronized (seqLock) {
+                                if (seq >= latestDeliveredSeq) {
+                                    latestDeliveredSeq = seq;
+                                    this.latestPngBytes = jpeg;
+                                    com.example.spatialweb.network.SpatialClientNetworking.sendStreamRelay(
+                                        screen.getId(),
+                                        com.example.spatialweb.network.SpatialStreamC2SPayload.KIND_VIDEO_JPEG,
+                                        jpeg
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        byte[] png = FastPngEncoder.encode(rawBytes, width, height);
+                        if (png != null && png.length > 0) {
+                            synchronized (seqLock) {
+                                if (seq >= latestDeliveredSeq) {
+                                    latestDeliveredSeq = seq;
+                                    this.latestPngBytes = png;
+                                    broadcastFrame(png);
+                                }
                             }
                         }
                     }
@@ -549,24 +713,304 @@ public final class SpatialStreamManager {
         }
     }
 
+    // --- Fast JPEG Encoder for Server-Relayed Streams ---
+    private static class FastJpegEncoder {
+        private static final int MAX_WIDTH = 854;
+        private static final float QUALITY = 0.70f;
+        private static final ThreadLocal<JpegState> STATE = ThreadLocal.withInitial(JpegState::new);
+
+        private static class JpegState {
+            BufferedImage rgbImage;
+            int[] rgbPixels;
+            final ByteArrayOutputStream baos = new ByteArrayOutputStream(65536);
+            final javax.imageio.ImageWriter writer;
+            final javax.imageio.plugins.jpeg.JPEGImageWriteParam param;
+
+            JpegState() {
+                javax.imageio.ImageWriter w = null;
+                javax.imageio.plugins.jpeg.JPEGImageWriteParam p = null;
+                try {
+                    var iter = ImageIO.getImageWritersByFormatName("jpeg");
+                    if (iter.hasNext()) {
+                        w = iter.next();
+                        p = new javax.imageio.plugins.jpeg.JPEGImageWriteParam(null);
+                        p.setCompressionMode(javax.imageio.ImageWriteParam.MODE_EXPLICIT);
+                        p.setCompressionQuality(QUALITY);
+                    }
+                } catch (Throwable ignored) {}
+                this.writer = w;
+                this.param = p;
+            }
+        }
+
+        static byte[] encode(byte[] rawRgba, int width, int height) {
+            if (rawRgba == null || width <= 0 || height <= 0) return null;
+            int outW = width > MAX_WIDTH ? MAX_WIDTH : width;
+            int outH = width > MAX_WIDTH ? Math.max(1, (int) Math.round((double) height * MAX_WIDTH / width)) : height;
+            JpegState st = STATE.get();
+            if (st.writer == null) return null;
+            if (st.rgbImage == null || st.rgbImage.getWidth() != outW || st.rgbImage.getHeight() != outH) {
+                st.rgbImage = new BufferedImage(outW, outH, BufferedImage.TYPE_INT_RGB);
+                st.rgbPixels = ((DataBufferInt) st.rgbImage.getRaster().getDataBuffer()).getData();
+            }
+            int[] dst = st.rgbPixels;
+            if (outW == width && outH == height) {
+                int total = width * height;
+                for (int i = 0; i < total; i++) {
+                    int si = i * 4;
+                    dst[i] = ((rawRgba[si] & 0xff) << 16) | ((rawRgba[si + 1] & 0xff) << 8) | (rawRgba[si + 2] & 0xff);
+                }
+            } else {
+                for (int y = 0; y < outH; y++) {
+                    int sy = (y * height) / outH;
+                    int srcRow = sy * width;
+                    int dstRow = y * outW;
+                    for (int x = 0; x < outW; x++) {
+                        int sx = (x * width) / outW;
+                        int si = (srcRow + sx) * 4;
+                        dst[dstRow + x] = ((rawRgba[si] & 0xff) << 16) | ((rawRgba[si + 1] & 0xff) << 8) | (rawRgba[si + 2] & 0xff);
+                    }
+                }
+            }
+            return writeJpeg(st, st.rgbImage);
+        }
+
+        static byte[] encodeBufferedImage(BufferedImage src) {
+            if (src == null) return null;
+            int w = src.getWidth();
+            int h = src.getHeight();
+            int outW = w > MAX_WIDTH ? MAX_WIDTH : w;
+            int outH = w > MAX_WIDTH ? Math.max(1, (int) Math.round((double) h * MAX_WIDTH / w)) : h;
+            JpegState st = STATE.get();
+            if (st.writer == null) return null;
+            if (st.rgbImage == null || st.rgbImage.getWidth() != outW || st.rgbImage.getHeight() != outH) {
+                st.rgbImage = new BufferedImage(outW, outH, BufferedImage.TYPE_INT_RGB);
+                st.rgbPixels = ((DataBufferInt) st.rgbImage.getRaster().getDataBuffer()).getData();
+            }
+            var g = st.rgbImage.createGraphics();
+            try {
+                g.drawImage(src, 0, 0, outW, outH, null);
+            } finally {
+                g.dispose();
+            }
+            return writeJpeg(st, st.rgbImage);
+        }
+
+        private static byte[] writeJpeg(JpegState st, BufferedImage img) {
+            try {
+                st.baos.reset();
+                try (javax.imageio.stream.MemoryCacheImageOutputStream ios = new javax.imageio.stream.MemoryCacheImageOutputStream(st.baos)) {
+                    st.writer.setOutput(ios);
+                    st.writer.write(null, new javax.imageio.IIOImage(img, null, null), st.param);
+                    ios.flush();
+                } finally {
+                    st.writer.setOutput(null);
+                }
+                return st.baos.toByteArray();
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+    }
+
+    private static final class JpegDecoderState {
+        javax.imageio.ImageReader reader;
+        boolean readerChecked = false;
+        int[] rgbScratch = null;
+
+        BufferedImage decode(byte[] data) throws IOException {
+            if (!this.readerChecked) {
+                this.readerChecked = true;
+                var iter = ImageIO.getImageReadersByFormatName("jpeg");
+                if (iter.hasNext()) {
+                    this.reader = iter.next();
+                }
+            }
+            if (this.reader != null) {
+                try (var iis = new javax.imageio.stream.MemoryCacheImageInputStream(new ByteArrayInputStream(data))) {
+                    this.reader.setInput(iis, true, true);
+                    return this.reader.read(0);
+                } catch (Throwable t) {
+                    try { this.reader.dispose(); } catch (Throwable ignored) {}
+                    this.reader = null;
+                    this.readerChecked = false;
+                } finally {
+                    if (this.reader != null) {
+                        try { this.reader.setInput(null); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+            return ImageIO.read(new ByteArrayInputStream(data));
+        }
+
+        int[] ensureScratch(int len) {
+            if (this.rgbScratch == null || this.rgbScratch.length < len) {
+                this.rgbScratch = new int[len];
+            }
+            return this.rgbScratch;
+        }
+    }
+
+    private static final ThreadLocal<JpegDecoderState> RELAY_JPEG_DECODER = ThreadLocal.withInitial(JpegDecoderState::new);
+
     // --- Receiver Class ---
     private static class StreamReceiver {
         private final SpatialScreen screen;
         private final String streamUrl;
+        private final boolean isRelay;
         private volatile boolean running = true;
         private Thread thread;
+        private Thread audioThread;
+        private volatile float audioGain = 0.0f;
+        private volatile float audioPan = 0.0f;
+        private volatile float audioCutoff = 20000.0f;
         private final AtomicReference<NativeImage> pendingFrame = new AtomicReference<>(null);
+        private final ArrayBlockingQueue<byte[]> relayAudioQueue = new ArrayBlockingQueue<>(32);
+        private final java.util.concurrent.atomic.AtomicBoolean decodeInFlight = new java.util.concurrent.atomic.AtomicBoolean(false);
+        private volatile boolean loggedFirstRelayFrame = false;
 
         public StreamReceiver(SpatialScreen screen, String streamUrl) {
             this.screen = screen;
             this.streamUrl = streamUrl;
+            this.isRelay = streamUrl != null && streamUrl.startsWith("spatialstream://relay/");
+        }
+
+        public void updateAudioParams(float gain, float pan, float cutoff) {
+            this.audioGain = Math.clamp(gain, 0.0f, 1.0f);
+            this.audioPan = Math.clamp(pan, -1.0f, 1.0f);
+            this.audioCutoff = Math.clamp(cutoff, 300.0f, 22000.0f);
         }
 
         public void start() {
             screen.isStreamViewer = true;
+            if (isRelay) {
+                audioThread = new Thread(this::relayAudioLoop, "SpatialStream-RelayAudio-" + screen.getId());
+                audioThread.setDaemon(true);
+                audioThread.start();
+                return;
+            }
             thread = new Thread(this::receiveLoop, "SpatialStream-Receiver-" + screen.getId());
             thread.setDaemon(true);
             thread.start();
+
+            audioThread = new Thread(this::audioReceiveLoop, "SpatialStream-AudioReceiver-" + screen.getId());
+            audioThread.setDaemon(true);
+            audioThread.start();
+        }
+
+        public void onRelayPacket(byte kind, byte[] data) {
+            if (!running || !isRelay || data == null || data.length == 0) return;
+            if (kind == com.example.spatialweb.network.SpatialStreamC2SPayload.KIND_VIDEO_JPEG) {
+                if (!decodeInFlight.compareAndSet(false, true)) {
+                    return;
+                }
+                DECODE_POOL.submit(() -> {
+                    try {
+                        JpegDecoderState dec = RELAY_JPEG_DECODER.get();
+                        BufferedImage bi = dec.decode(data);
+                        if (bi != null && running && !screen.isClosing && !screen.isFullyClosed()) {
+                            int w = bi.getWidth();
+                            int h = bi.getHeight();
+                            NativeImage ni = new NativeImage(w, h, false);
+                            if (bi.getType() == BufferedImage.TYPE_3BYTE_BGR
+                                && bi.getRaster().getDataBuffer() instanceof java.awt.image.DataBufferByte dbb) {
+                                byte[] bgr = dbb.getData();
+                                int expected = w * h * 3;
+                                if (bgr.length >= expected) {
+                                    int idx = 0;
+                                    for (int y = 0; y < h; y++) {
+                                        for (int x = 0; x < w; x++) {
+                                            int b = bgr[idx] & 0xFF;
+                                            int g = bgr[idx + 1] & 0xFF;
+                                            int r = bgr[idx + 2] & 0xFF;
+                                            ni.setPixelABGR(x, y, 0xFF000000 | (b << 16) | (g << 8) | r);
+                                            idx += 3;
+                                        }
+                                    }
+                                }
+                            } else {
+                                int[] rgb = dec.ensureScratch(w * h);
+                                bi.getRGB(0, 0, w, h, rgb, 0, w);
+                                for (int y = 0; y < h; y++) {
+                                    int row = y * w;
+                                    for (int x = 0; x < w; x++) {
+                                        ni.setPixel(x, y, rgb[row + x]);
+                                    }
+                                }
+                            }
+                            NativeImage prev = pendingFrame.getAndSet(ni);
+                            if (prev != null) {
+                                prev.close();
+                            }
+                            if (!loggedFirstRelayFrame) {
+                                loggedFirstRelayFrame = true;
+                                System.out.println("[SpatialStream-Receiver] First relayed frame received (" + w + "x" + h + ") for screen " + screen.getId());
+                            }
+                            Minecraft.getInstance().execute(this::applyPendingFrame);
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        decodeInFlight.set(false);
+                    }
+                });
+            } else if (kind == com.example.spatialweb.network.SpatialStreamC2SPayload.KIND_AUDIO_PCM) {
+                while (!relayAudioQueue.offer(data)) {
+                    relayAudioQueue.poll();
+                }
+            }
+        }
+
+        private void relayAudioLoop() {
+            javax.sound.sampled.AudioFormat outFmt = new javax.sound.sampled.AudioFormat(24000.0f, 16, 2, true, false);
+            javax.sound.sampled.SourceDataLine line = null;
+            byte[] outBuf = new byte[16384];
+            double lpState = 0.0;
+            try {
+                while (running && !screen.isClosing && !screen.isFullyClosed()) {
+                    byte[] pcm = relayAudioQueue.poll(500, TimeUnit.MILLISECONDS);
+                    if (pcm == null || pcm.length < 2) continue;
+                    if (line == null) {
+                        javax.sound.sampled.DataLine.Info info = new javax.sound.sampled.DataLine.Info(javax.sound.sampled.SourceDataLine.class, outFmt);
+                        if (javax.sound.sampled.AudioSystem.isLineSupported(info)) {
+                            line = (javax.sound.sampled.SourceDataLine) javax.sound.sampled.AudioSystem.getLine(info);
+                            line.open(outFmt, 16384);
+                            line.start();
+                        }
+                    }
+                    if (line == null) continue;
+                    int samples = pcm.length / 2;
+                    if (outBuf.length < samples * 4) {
+                        outBuf = new byte[samples * 4];
+                    }
+                    float g = this.audioGain;
+                    float p = this.audioPan;
+                    float c = this.audioCutoff;
+                    float leftGain = g * Math.min(1.0f, 1.0f - p);
+                    float rightGain = g * Math.min(1.0f, 1.0f + p);
+                    double rc = 1.0 / (2.0 * Math.PI * c);
+                    double dt = 1.0 / 24000.0;
+                    double alpha = (c >= 19000.0f) ? 1.0 : (dt / (rc + dt));
+                    for (int i = 0; i < samples; i++) {
+                        int idx = i * 2;
+                        short mono = (short) ((pcm[idx] & 0xff) | ((pcm[idx + 1] & 0xff) << 8));
+                        lpState = lpState + alpha * (mono - lpState);
+                        int lVal = Math.clamp((int) Math.round(lpState * leftGain), -32768, 32767);
+                        int rVal = Math.clamp((int) Math.round(lpState * rightGain), -32768, 32767);
+                        int oIdx = i * 4;
+                        outBuf[oIdx] = (byte) (lVal & 0xff);
+                        outBuf[oIdx + 1] = (byte) ((lVal >> 8) & 0xff);
+                        outBuf[oIdx + 2] = (byte) (rVal & 0xff);
+                        outBuf[oIdx + 3] = (byte) ((rVal >> 8) & 0xff);
+                    }
+                    line.write(outBuf, 0, samples * 4);
+                }
+            } catch (InterruptedException ignored) {
+            } catch (Throwable ignored) {
+            } finally {
+                if (line != null) {
+                    try { line.stop(); line.close(); } catch (Throwable ignored) {}
+                }
+            }
         }
 
         public void stop() {
@@ -575,10 +1019,149 @@ public final class SpatialStreamManager {
                 thread.interrupt();
                 thread = null;
             }
+            if (audioThread != null) {
+                audioThread.interrupt();
+                audioThread = null;
+            }
             NativeImage leftover = pendingFrame.getAndSet(null);
             if (leftover != null) {
                 leftover.close();
             }
+        }
+
+        private void audioReceiveLoop() {
+            String httpUrl = streamUrl.replace("spatialstream://", "http://");
+            String audioPathUrl = httpUrl.endsWith("/frame") ? httpUrl.replace("/frame", "/audio")
+                : (httpUrl.endsWith("/stream") ? httpUrl.replace("/stream", "/audio") : (httpUrl + "/audio"));
+            String localhostAudioUrl = null;
+            boolean isLocal = false;
+            try {
+                URI u = URI.create(audioPathUrl);
+                localhostAudioUrl = "http://127.0.0.1:" + u.getPort() + u.getPath();
+                isLocal = isLocalAddress(u.getHost());
+            } catch (Throwable ignored) {}
+
+            String activeUrl = (isLocal && localhostAudioUrl != null) ? localhostAudioUrl : audioPathUrl;
+            javax.sound.sampled.AudioFormat outFmt = new javax.sound.sampled.AudioFormat(24000.0f, 16, 2, true, false);
+            javax.sound.sampled.SourceDataLine line = null;
+            byte[] inBuf = new byte[4096];
+            byte[] outBuf = new byte[8192];
+            double lpState = 0.0;
+            int consecutiveErrors = 0;
+
+            try {
+                while (running && !screen.isClosing && !screen.isFullyClosed()) {
+                    HttpURLConnection conn = null;
+                    try {
+                        URI uri = URI.create(activeUrl);
+                        conn = (HttpURLConnection) uri.toURL().openConnection();
+                        conn.setConnectTimeout(2500);
+                        conn.setReadTimeout(6000);
+                        conn.setRequestMethod("GET");
+                        conn.connect();
+
+                        if (conn.getResponseCode() == 200) {
+                            consecutiveErrors = 0;
+                            if (line == null) {
+                                javax.sound.sampled.DataLine.Info info = new javax.sound.sampled.DataLine.Info(javax.sound.sampled.SourceDataLine.class, outFmt);
+                                if (javax.sound.sampled.AudioSystem.isLineSupported(info)) {
+                                    line = (javax.sound.sampled.SourceDataLine) javax.sound.sampled.AudioSystem.getLine(info);
+                                    line.open(outFmt, 16384);
+                                    line.start();
+                                }
+                            }
+                            try (InputStream in = new BufferedInputStream(conn.getInputStream(), 8192)) {
+                                int leftoverByte = -1;
+                                while (running && !screen.isClosing && !screen.isFullyClosed()) {
+                                    int n = in.read(inBuf, 0, inBuf.length);
+                                    if (n < 0) break;
+                                    if (n == 0 || line == null) continue;
+
+                                    int offset = 0;
+                                    int totalBytes = n;
+                                    if (leftoverByte >= 0) {
+                                        short s = (short) ((leftoverByte & 0xff) | ((inBuf[0] & 0xff) << 8));
+                                        leftoverByte = -1;
+                                        offset = 1;
+                                        totalBytes--;
+                                        lpState = writeSpatialStereoSample(s, lpState, outBuf, 0);
+                                        line.write(outBuf, 0, 4);
+                                    }
+                                    if ((totalBytes & 1) != 0) {
+                                        leftoverByte = inBuf[offset + totalBytes - 1] & 0xff;
+                                        totalBytes--;
+                                    }
+                                    int samples = totalBytes / 2;
+                                    if (samples > 0) {
+                                        float g = this.audioGain;
+                                        float p = this.audioPan;
+                                        float c = this.audioCutoff;
+                                        float leftGain = g * Math.min(1.0f, 1.0f - p);
+                                        float rightGain = g * Math.min(1.0f, 1.0f + p);
+                                        double rc = 1.0 / (2.0 * Math.PI * c);
+                                        double dt = 1.0 / 24000.0;
+                                        double alpha = (c >= 19000.0f) ? 1.0 : (dt / (rc + dt));
+
+                                        for (int i = 0; i < samples; i++) {
+                                            int idx = offset + i * 2;
+                                            short mono = (short) ((inBuf[idx] & 0xff) | ((inBuf[idx + 1] & 0xff) << 8));
+                                            lpState = lpState + alpha * (mono - lpState);
+                                            int lVal = Math.clamp((int) Math.round(lpState * leftGain), -32768, 32767);
+                                            int rVal = Math.clamp((int) Math.round(lpState * rightGain), -32768, 32767);
+                                            int oIdx = i * 4;
+                                            outBuf[oIdx] = (byte) (lVal & 0xff);
+                                            outBuf[oIdx + 1] = (byte) ((lVal >> 8) & 0xff);
+                                            outBuf[oIdx + 2] = (byte) (rVal & 0xff);
+                                            outBuf[oIdx + 3] = (byte) ((rVal >> 8) & 0xff);
+                                        }
+                                        line.write(outBuf, 0, samples * 4);
+                                    }
+                                }
+                            }
+                        } else {
+                            consecutiveErrors++;
+                        }
+                    } catch (Throwable ignored) {
+                        consecutiveErrors++;
+                        if (consecutiveErrors >= 2) {
+                            if (localhostAudioUrl != null && !activeUrl.equals(localhostAudioUrl)) {
+                                activeUrl = localhostAudioUrl;
+                            } else if (!activeUrl.equals(audioPathUrl)) {
+                                activeUrl = audioPathUrl;
+                            }
+                            consecutiveErrors = 0;
+                        }
+                    } finally {
+                        if (conn != null) {
+                            try { conn.disconnect(); } catch (Throwable ignored) {}
+                        }
+                    }
+                    if (running && !screen.isClosing && !screen.isFullyClosed()) {
+                        try { Thread.sleep(200); } catch (InterruptedException e) { break; }
+                    }
+                }
+            } finally {
+                if (line != null) {
+                    try { line.stop(); line.close(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+
+        private double writeSpatialStereoSample(short mono, double lpState, byte[] out, int outOffset) {
+            float g = this.audioGain;
+            float p = this.audioPan;
+            float c = this.audioCutoff;
+            double rc = 1.0 / (2.0 * Math.PI * c);
+            double dt = 1.0 / 24000.0;
+            double alpha = (c >= 19000.0f) ? 1.0 : (dt / (rc + dt));
+            lpState = lpState + alpha * (mono - lpState);
+            int lVal = Math.clamp((int) Math.round(lpState * g * Math.min(1.0f, 1.0f - p)), -32768, 32767);
+            int rVal = Math.clamp((int) Math.round(lpState * g * Math.min(1.0f, 1.0f + p)), -32768, 32767);
+            out[outOffset] = (byte) (lVal & 0xff);
+            out[outOffset + 1] = (byte) ((lVal >> 8) & 0xff);
+            out[outOffset + 2] = (byte) (rVal & 0xff);
+            out[outOffset + 3] = (byte) ((rVal >> 8) & 0xff);
+            return lpState;
         }
 
         private void receiveLoop() {
@@ -752,7 +1335,7 @@ public final class SpatialStreamManager {
                     );
                     screen.streamTextureView = RenderSystem.getDevice().createTextureView(screen.streamTexture);
                 }
-                RenderSystem.getDevice().createCommandEncoder().writeToTexture(screen.streamTexture, image);
+                RenderSystem.getDevice().createCommandEncoder().writeToTexture(screen.streamTexture, image.getPixelBytes(), 0, 0, 0, 0, w, h);
             } catch (Throwable t) {
                 System.err.println("[SpatialStream-Receiver] Texture update error: " + t.getMessage());
                 t.printStackTrace();

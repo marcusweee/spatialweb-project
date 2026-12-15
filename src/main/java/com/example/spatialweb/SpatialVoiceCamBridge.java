@@ -1,10 +1,14 @@
 package com.example.spatialweb;
 
 import com.example.spatialweb.network.SpatialClientNetworking;
-import com.mojang.blaze3d.platform.NativeImage;
+import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.blaze3d.pipeline.TextureTarget;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.GpuFormat;
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import com.mojang.renderpearl.api.textures.GpuTexture;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.Screenshot;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.phys.Vec3;
@@ -16,20 +20,25 @@ import javax.imageio.ImageWriteParam;
 import javax.imageio.ImageWriter;
 import javax.imageio.stream.MemoryCacheImageOutputStream;
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferInt;
 import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
 import java.util.Base64;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Captures real Minecraft GPU frames from the front of a SpatialScreen
- * (Immersive-Portals-style camera override + offscreen render pass) when
- * nearby players are present, and streams them as a virtual webcam into
- * in-game browsers (e.g. Google Meet). Shows a black screen when no players are nearby.
+ * using pipelined multi-slot GPU readback + off-thread bilinear downsampling,
+ * and feeds local calls directly while streaming JPEGs to remote viewers.
  */
 public final class SpatialVoiceCamBridge {
 
@@ -37,20 +46,145 @@ public final class SpatialVoiceCamBridge {
     public static volatile Vec3 captureCamPos = null;
     public static volatile float captureCamYaw = 0.0f;
     public static volatile float captureCamPitch = 0.0f;
-    public static volatile int captureCamViewChunks = 6;
+    public static volatile int captureCamViewChunks = 8;
+    public static volatile float captureCamFov = 72.0f;
+    public static volatile RenderTarget activeCamRenderTarget = null;
+    public static volatile int captureTargetWidth = 0;
+    public static volatile int captureTargetHeight = 0;
+
+    private static TextureTarget camRenderTarget = null;
+
+    private record DownsamplePlan(
+        int srcW,
+        int srcH,
+        int outW,
+        int outH,
+        int cropW,
+        int cropH,
+        int cropY,
+        int[] x0ByteOff,
+        int[] x1ByteOff,
+        int[] xFrac
+    ) {}
+
+    private static volatile DownsamplePlan cachedPlan = null;
+
+    private static final int READBACK_POOL_SIZE = 2;
+    private static final ReadbackSlot[] READBACK_POOL = new ReadbackSlot[READBACK_POOL_SIZE];
+    static {
+        for (int i = 0; i < READBACK_POOL_SIZE; i++) {
+            READBACK_POOL[i] = new ReadbackSlot();
+        }
+    }
+
+    private static int roundRobinIndex = 0;
+    private static long lastMainFrameNs = 0L;
+    private static long lastActiveCamNs = 0L;
+    private static long lastIdleCheckMs = 0L;
+    private static double emaFrameMs = 16.0;
+    private static double emaCamRenderMs = 2.0;
 
     private static final Map<UUID, CamState> CAM_STATES = new ConcurrentHashMap<>();
-    private static final ExecutorService CAM_ENCODER = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "SpatialVoiceCam-Encoder");
-        t.setDaemon(true);
-        return t;
-    });
+    private static final ExecutorService CAM_WORKERS = createCamWorkers();
+
+    private static ExecutorService createCamWorkers() {
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
+            2,
+            2,
+            15L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(),
+            r -> {
+                Thread t = new Thread(r, "SpatialVoiceCam-Worker");
+                t.setDaemon(true);
+                return t;
+            }
+        );
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
+
+    private static final class ReadbackSlot {
+        GpuBuffer gpuBuf = null;
+        long gpuBufSize = 0L;
+        byte[] rawBytes = null;
+        int[] abgrBuf = null;
+        final AtomicBoolean inFlight = new AtomicBoolean(false);
+        volatile boolean retired = false;
+
+        GpuBuffer ensureGpuBuffer(long requiredBytes) {
+            if (this.gpuBuf == null || this.gpuBufSize != requiredBytes) {
+                closeGpuNow();
+                this.gpuBuf = RenderSystem.getDevice().createBuffer(
+                    () -> "SpatialVoiceCam Readback",
+                    GpuBuffer.USAGE_MAP_READ | GpuBuffer.USAGE_COPY_DST,
+                    requiredBytes
+                );
+                this.gpuBufSize = requiredBytes;
+            }
+            this.retired = false;
+            return this.gpuBuf;
+        }
+
+        byte[] ensureRawBytes(int requiredBytes) {
+            if (this.rawBytes == null || this.rawBytes.length < requiredBytes) {
+                this.rawBytes = new byte[requiredBytes];
+            }
+            return this.rawBytes;
+        }
+
+        int[] ensureAbgrBuf(int len) {
+            if (this.abgrBuf == null || this.abgrBuf.length < len) {
+                this.abgrBuf = new int[len];
+            }
+            return this.abgrBuf;
+        }
+
+        void closeGpuNow() {
+            if (this.gpuBuf != null) {
+                try {
+                    this.gpuBuf.close();
+                } catch (Throwable ignored) {}
+                this.gpuBuf = null;
+                this.gpuBufSize = 0L;
+            }
+            this.retired = false;
+        }
+
+        void releaseAll() {
+            closeGpuNow();
+            this.rawBytes = null;
+            this.abgrBuf = null;
+        }
+    }
 
     private static final class CamState {
-        long lastCaptureMs = 0L;
+        long lastCaptureNs = 0L;
+        long lastNetSendNs = 0L;
+        long lastMeetSendNs = 0L;
         boolean lastSentBlack = false;
-        volatile boolean inFlight = false;
+        volatile float adaptiveCallQuality = -1.0f;
+        volatile int lastNetOutW = -1;
+        volatile float adaptiveMeetQuality = -1.0f;
+        volatile int lastMeetOutW = -1;
+        final AtomicInteger pendingJobs = new AtomicInteger(0);
+        final AtomicBoolean netEncoding = new AtomicBoolean(false);
+        final AtomicBoolean meetEncoding = new AtomicBoolean(false);
     }
+
+    private static final class JpegEncoderState {
+        BufferedImage img;
+        int[] imgPixels;
+        int imgW;
+        int imgH;
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream(98304);
+        ImageWriter writer;
+        ImageWriteParam param;
+        float lastQuality = -1.0f;
+        boolean writerChecked = false;
+    }
+
+    private static final ThreadLocal<JpegEncoderState> JPEG_ENCODER_STATE = ThreadLocal.withInitial(JpegEncoderState::new);
 
     private SpatialVoiceCamBridge() {}
 
@@ -59,7 +193,6 @@ public final class SpatialVoiceCamBridge {
         screen.voiceCamEnabled = enabled;
         CamState state = CAM_STATES.computeIfAbsent(screen.getId(), k -> new CamState());
         state.lastSentBlack = !enabled;
-        state.inFlight = false;
         if (screen.browser != null) {
             SpatialBrowserKeyBridge.setVirtualCamState(screen.browser, enabled, screen.camFps.fps);
         }
@@ -76,23 +209,73 @@ public final class SpatialVoiceCamBridge {
         if (screen != null) {
             screen.voiceCamEnabled = false;
             CAM_STATES.remove(screen.getId());
+            SodiumCamIsolation.cleanupScreen(screen.getId());
             SpatialClientNetworking.sendVoiceDeviceState(screen);
         }
+    }
+
+    public static void cleanupGpuResources() {
+        SodiumCamIsolation.clearAll();
+        cachedPlan = null;
+        lastActiveCamNs = 0L;
+        releaseCamRenderTarget();
+        for (ReadbackSlot slot : READBACK_POOL) {
+            if (!slot.inFlight.get()) {
+                slot.releaseAll();
+            } else {
+                slot.retired = true;
+            }
+        }
+        CAM_STATES.clear();
+    }
+
+    private static RenderTarget ensureCamRenderTarget(int w, int h) {
+        if (w <= 0 || h <= 0) return null;
+        try {
+            if (camRenderTarget == null) {
+                camRenderTarget = new TextureTarget("SpatialWeb Cam", w, h, GpuFormat.RGBA8_UNORM, GpuFormat.D32_FLOAT);
+            } else if (camRenderTarget.width != w || camRenderTarget.height != h) {
+                camRenderTarget.resize(w, h);
+            }
+            if (camRenderTarget.getColorTexture() != null && camRenderTarget.getColorTextureView() != null) {
+                return camRenderTarget;
+            }
+        } catch (Throwable ignored) {
+            releaseCamRenderTarget();
+        }
+        return null;
+    }
+
+    private static void releaseCamRenderTarget() {
+        activeCamRenderTarget = null;
+        captureTargetWidth = 0;
+        captureTargetHeight = 0;
+        if (camRenderTarget != null) {
+            try {
+                camRenderTarget.destroyBuffers();
+            } catch (Throwable ignored) {}
+            camRenderTarget = null;
+        }
+    }
+
+    private static ReadbackSlot acquireFreeSlot() {
+        for (ReadbackSlot slot : READBACK_POOL) {
+            if (!slot.retired && slot.inFlight.compareAndSet(false, true)) {
+                return slot;
+            }
+        }
+        return null;
+    }
+
+    private static boolean matchesCefBrowser(SpatialScreen s, Object cefBrowser) {
+        if (s == null || s.browser == null || cefBrowser == null) return false;
+        return s.browser == cefBrowser || SpatialBrowserKeyBridge.getCefBrowser(s.browser) == cefBrowser;
     }
 
     public static void syncForCefBrowser(Object cefBrowser) {
         if (cefBrowser == null) return;
         for (SpatialScreen s : SpatialManager.SCREENS) {
-            if (s.browser == null) continue;
-            boolean match = (s.browser == cefBrowser);
-            if (!match) {
-                try {
-                    java.lang.reflect.Method m = s.browser.getClass().getMethod("getCefBrowser");
-                    m.setAccessible(true);
-                    match = (m.invoke(s.browser) == cefBrowser);
-                } catch (Throwable ignored) {}
-            }
-            if (match) {
+            if (matchesCefBrowser(s, cefBrowser)) {
                 SpatialBrowserKeyBridge.setVirtualCamState(s.browser, s.voiceCamEnabled, s.camFps.fps);
                 return;
             }
@@ -102,16 +285,7 @@ public final class SpatialVoiceCamBridge {
     public static String getEarlyStateJs(Object cefBrowser) {
         if (cefBrowser == null) return "";
         for (SpatialScreen s : SpatialManager.SCREENS) {
-            if (s.browser == null) continue;
-            boolean match = (s.browser == cefBrowser);
-            if (!match) {
-                try {
-                    java.lang.reflect.Method m = s.browser.getClass().getMethod("getCefBrowser");
-                    m.setAccessible(true);
-                    match = (m.invoke(s.browser) == cefBrowser);
-                } catch (Throwable ignored) {}
-            }
-            if (match) {
+            if (matchesCefBrowser(s, cefBrowser)) {
                 return "window.__spatialVoiceCamEnabled = " + s.voiceCamEnabled + ";window.__spatialVoiceCamFps = " + s.camFps.fps + ";";
             }
         }
@@ -119,145 +293,543 @@ public final class SpatialVoiceCamBridge {
     }
 
     public static void tick(Minecraft mc) {
-        // Capture is driven directly before the main frame in MinecraftMixin.runTick
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - lastIdleCheckMs >= 1000L) {
+            lastIdleCheckMs = nowMs;
+            SodiumCamIsolation.evictStaleCaches(2000L);
+            if (lastActiveCamNs != 0L && (System.nanoTime() - lastActiveCamNs) >= 3_000_000_000L) {
+                cachedPlan = null;
+                SodiumCamIsolation.clearAll();
+                lastActiveCamNs = 0L;
+                releaseCamRenderTarget();
+                for (ReadbackSlot slot : READBACK_POOL) {
+                    if (!slot.inFlight.get()) {
+                        slot.releaseAll();
+                    }
+                }
+            }
+        }
     }
 
     public static void captureIfNeeded(Minecraft mc) {
-        if (isCapturingCam || mc == null || mc.level == null || mc.gameRenderer == null || SpatialManager.SCREENS.isEmpty()) {
+        if (isCapturingCam
+            || mc == null
+            || mc.level == null
+            || mc.gameRenderer == null
+            || mc.getWindow() == null
+            || mc.getWindow().getWidth() <= 0
+            || mc.getWindow().getHeight() <= 0
+            || mc.getWindow().isIconified()
+            || SpatialManager.SCREENS.isEmpty()) {
             return;
         }
-        ClientLevel level = mc.level;
-        long now = System.currentTimeMillis();
-        boolean capturedThisFrame = false;
 
-        for (SpatialScreen s : SpatialManager.SCREENS) {
-            if (!s.voiceCamEnabled || s.isClosing || s.isFullyClosed() || s.browser == null) continue;
+        long nowNs = System.nanoTime();
+        boolean windowActive = mc.isWindowActive();
+        if (windowActive && lastMainFrameNs != 0L) {
+            double dtMs = Math.clamp((nowNs - lastMainFrameNs) * 1e-6, 1.0, 200.0);
+            emaFrameMs = emaFrameMs * 0.85 + dtMs * 0.15;
+        }
+        lastMainFrameNs = nowNs;
+
+        int maxAffordableFps = emaFrameMs > 33.0 ? 8 : (emaFrameMs > 22.0 ? 12 : (emaFrameMs > 16.0 ? 18 : (emaFrameMs > 10.0 ? 24 : (emaFrameMs < 8.0 ? 45 : 30))));
+        int camBudgetFps = (int) Math.clamp(Math.round(220.0 / Math.max(1.5, emaCamRenderMs)), 6, 60);
+        maxAffordableFps = Math.min(maxAffordableFps, camBudgetFps);
+        boolean hasRemote = SpatialCallManager.hasRemotePlayers();
+        double maxRenderDistPlus = SpatialWorldRenderer.getMaxRenderDistance(mc) + 4.0;
+        double maxRenderDistSqr = maxRenderDistPlus * maxRenderDistPlus;
+        ClientLevel level = mc.level;
+        int count = SpatialManager.SCREENS.size();
+        int startIdx = Math.floorMod(roundRobinIndex, count);
+
+        for (int offset = 0; offset < count; offset++) {
+            int idx = (startIdx + offset) % count;
+            SpatialScreen s = SpatialManager.SCREENS.get(idx);
+            if (s.isClosing || s.isFullyClosed()) continue;
+
+            boolean wantMeetCam = s.voiceCamEnabled && s.browser != null;
+            boolean wantCallCam = SpatialCallManager.shouldCaptureCameraForScreen(s);
+            if (!wantMeetCam && !wantCallCam) continue;
+            lastActiveCamNs = nowNs;
+
+            if (!wantMeetCam && !hasRemote && mc.player != null) {
+                boolean anyVisibleCallScreen = false;
+                for (SpatialScreen vs : SpatialManager.SCREENS) {
+                    if (vs.isClosing || vs.isFullyClosed() || vs.isMinimized) continue;
+                    if (SpatialCallManager.isScreenInCall(vs.id) && mc.player.position().distanceToSqr(vs.position) <= maxRenderDistSqr) {
+                        anyVisibleCallScreen = true;
+                        break;
+                    }
+                }
+                if (!anyVisibleCallScreen) {
+                    continue;
+                }
+            }
 
             CamState state = CAM_STATES.computeIfAbsent(s.getId(), k -> new CamState());
-            long intervalMs = Math.max(16L, 1000L / Math.max(1, s.camFps.fps));
-            if (now - state.lastCaptureMs < intervalMs) continue;
+            SpatialScreen.CamResolution camRes = s.camResolution != null ? s.camResolution : SpatialScreen.CamResolution.P720;
+            int requestedFps = Math.max(1, s.camFps != null ? s.camFps.fps : 30);
+            int effectiveFps = Math.max(1, Math.min(requestedFps, maxAffordableFps));
+            if (!windowActive) {
+                effectiveFps = Math.min(effectiveFps, (wantCallCam && hasRemote) ? 15 : 4);
+            } else if (wantMeetCam) {
+                if (camRes == SpatialScreen.CamResolution.P1080) {
+                    effectiveFps = Math.min(effectiveFps, (emaFrameMs < 9.5 && emaCamRenderMs < 4.5) ? 30 : 20);
+                } else if (camRes == SpatialScreen.CamResolution.P720) {
+                    effectiveFps = Math.min(effectiveFps, (emaFrameMs < 8.5 && emaCamRenderMs < 3.5) ? 40 : 30);
+                }
+            }
+            long intervalNs = Math.max(10_000_000L, (1_000_000_000L / Math.max(1, effectiveFps)) - 2_500_000L);
+            if (state.lastCaptureNs != 0L && (nowNs - state.lastCaptureNs) < intervalNs) continue;
 
-            boolean hasNearbyPlayer = false;
+            boolean hasNearbyPlayer = s.camAlwaysOn || wantCallCam;
             Vector3f n = s.getNormal();
-            for (Player p : level.players()) {
-                Vec3 eye = p.getEyePosition();
-                if (s.computeAudioDistanceGain(eye) > 0.001f) {
-                    double dot = (eye.x - s.position.x) * n.x
-                        + (eye.y - s.position.y) * n.y
-                        + (eye.z - s.position.z) * n.z;
-                    if (dot > -0.5) {
-                        hasNearbyPlayer = true;
-                        break;
+            if (!hasNearbyPlayer) {
+                double detectDist = Math.max(s.audioMaxDistance, 24.0f);
+                double detectDistSqr = detectDist * detectDist;
+                for (Player p : level.players()) {
+                    Vec3 eye = p.getEyePosition();
+                    if (eye.distanceToSqr(s.position) <= detectDistSqr) {
+                        double dot = (eye.x - s.position.x) * n.x
+                            + (eye.y - s.position.y) * n.y
+                            + (eye.z - s.position.z) * n.z;
+                        if (dot > -0.75) {
+                            hasNearbyPlayer = true;
+                            break;
+                        }
                     }
                 }
             }
 
             if (!hasNearbyPlayer) {
-                state.lastCaptureMs = now;
-                if (!state.lastSentBlack) {
+                state.lastCaptureNs = nowNs;
+                if (wantMeetCam && !state.lastSentBlack) {
                     SpatialBrowserKeyBridge.pushCamBlack(s.browser);
                     state.lastSentBlack = true;
                 }
                 continue;
             }
 
-            if (capturedThisFrame || state.inFlight) continue;
+            if (state.pendingJobs.get() >= 2) continue;
 
-            capturedThisFrame = true;
-            state.lastCaptureMs = now;
+            ReadbackSlot slot = acquireFreeSlot();
+            if (slot == null) {
+                break;
+            }
+
+            roundRobinIndex = (idx + 1) % count;
+            state.lastCaptureNs = nowNs;
             state.lastSentBlack = false;
-            state.inFlight = true;
+            state.pendingJobs.incrementAndGet();
+            final int capturedEffectiveFps = effectiveFps;
+            final long frameNowNs = nowNs;
 
             Vector3f fwd = new Vector3f(n).normalize();
-            captureCamPos = new Vec3(
-                s.position.x + fwd.x * 0.25,
-                s.position.y + fwd.y * 0.25,
-                s.position.z + fwd.z * 0.25
+            double stepDist = 0.30;
+            Vec3 candidate = new Vec3(
+                s.position.x + fwd.x * stepDist,
+                s.position.y + fwd.y * stepDist,
+                s.position.z + fwd.z * stepDist
             );
+            while (stepDist < 0.75 && level.getBlockState(net.minecraft.core.BlockPos.containing(candidate)).isSolidRender()) {
+                stepDist += 0.15;
+                candidate = new Vec3(
+                    s.position.x + fwd.x * stepDist,
+                    s.position.y + fwd.y * stepDist,
+                    s.position.z + fwd.z * stepDist
+                );
+            }
+            captureCamPos = candidate;
             captureCamYaw = (float) Math.toDegrees(Math.atan2(-fwd.x, fwd.z));
             captureCamPitch = (float) Math.toDegrees(Math.asin(Math.clamp(-fwd.y, -1.0f, 1.0f)));
             captureCamViewChunks = Math.clamp(s.camViewChunks, 2, 16);
+            captureCamFov = Math.clamp(s.camFov, 50.0f, 100.0f);
 
-            final int outW = s.camResolution.width;
-            final int outH = s.camResolution.height;
+            final boolean sendMeet = wantMeetCam;
+            final boolean sendCall = wantCallCam;
+            int targetW = camRes.width;
+            int targetH = camRes.height;
+            if (sendCall && !sendMeet && hasRemote) {
+                if (camRes == SpatialScreen.CamResolution.P1080) {
+                    targetW = 1280;
+                    targetH = 720;
+                } else if (camRes == SpatialScreen.CamResolution.P720) {
+                    targetW = 960;
+                    targetH = 540;
+                }
+            }
+            final int outW = targetW;
+            final int outH = targetH;
+            DeltaTracker dt = mc.getDeltaTracker();
 
+            boolean useOffscreenTarget = !SodiumCamIsolation.isIrisShaderPackInUse();
+            RenderTarget offscreen = useOffscreenTarget ? ensureCamRenderTarget(outW, outH) : null;
+            if (offscreen != null) {
+                activeCamRenderTarget = offscreen;
+                captureTargetWidth = offscreen.width;
+                captureTargetHeight = offscreen.height;
+            } else {
+                activeCamRenderTarget = null;
+                captureTargetWidth = 0;
+                captureTargetHeight = 0;
+            }
+
+            long camStartNs = System.nanoTime();
             isCapturingCam = true;
+            SodiumCamIsolation.Snapshot isoSnap = SodiumCamIsolation.beginCamCapture(mc, s.getId(), captureCamPos, captureCamYaw, captureCamPitch);
             try {
-                mc.gameRenderer.mainCamera().update(DeltaTracker.ONE);
-                mc.gameRenderer.extract(DeltaTracker.ONE, true);
+                mc.gameRenderer.mainCamera().update(dt);
+                mc.gameRenderer.extract(dt, true);
                 mc.gameRenderer.renderLevel();
-                Screenshot.takeScreenshot(mc.gameRenderer.mainRenderTarget(), img -> {
+
+                RenderTarget rt = (activeCamRenderTarget != null) ? activeCamRenderTarget : mc.gameRenderer.mainRenderTarget();
+                GpuTexture colorTex = (rt != null) ? rt.getColorTexture() : null;
+                if (colorTex == null || rt.width <= 0 || rt.height <= 0 || colorTex.getFormat().blockSize() != 4) {
+                    slot.inFlight.set(false);
+                    state.pendingJobs.decrementAndGet();
+                    break;
+                }
+
+                final int srcW = rt.width;
+                final int srcH = rt.height;
+                final long requiredBytes = (long) srcW * (long) srcH * 4L;
+                if (requiredBytes > Integer.MAX_VALUE) {
+                    slot.inFlight.set(false);
+                    state.pendingJobs.decrementAndGet();
+                    break;
+                }
+                final int totalBytes = (int) requiredBytes;
+                final GpuBuffer capturedBuf = slot.ensureGpuBuffer(requiredBytes);
+                RenderSystem.getDevice().createCommandEncoder().copyTextureToBuffer(colorTex, capturedBuf, 0L, 0);
+
+                RenderSystem.queueFencedTask(() -> {
+                    boolean copied = false;
+                    if (!slot.retired) {
+                        try (var view = capturedBuf.map(true, false)) {
+                            ByteBuffer dup = view.data().duplicate();
+                            dup.position(0);
+                            if (dup.remaining() >= totalBytes) {
+                                byte[] raw = slot.ensureRawBytes(totalBytes);
+                                dup.get(raw, 0, totalBytes);
+                                copied = true;
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                    if (slot.retired) {
+                        slot.releaseAll();
+                    }
+                    if (!copied) {
+                        slot.inFlight.set(false);
+                        state.pendingJobs.decrementAndGet();
+                        return;
+                    }
+
+                    final byte[] rawData = slot.rawBytes;
                     try {
-                        int[] downsampled = downsampleNativeImage(img, outW, outH);
-                        CAM_ENCODER.execute(() -> {
+                        CAM_WORKERS.execute(() -> {
                             try {
-                                String b64 = encodeRgbJpegBase64(downsampled, outW, outH);
-                                if (b64 != null && s.voiceCamEnabled && !s.isClosing && !s.isFullyClosed() && s.browser != null) {
-                                    SpatialBrowserKeyBridge.pushCamFrameBase64(s.browser, b64);
+                                int[] abgr = downsampleBytesBilinear(rawData, srcW, srcH, slot.ensureAbgrBuf(outW * outH), outW, outH);
+                                if (abgr != null && !s.isClosing && !s.isFullyClosed()) {
+                                    boolean activeCall = sendCall && SpatialCallManager.isScreenInCall(s.getId());
+                                    if (activeCall) {
+                                        SpatialCallManager.onLocalCallCameraAbgr(s.getId(), abgr, outW, outH);
+                                    }
+                                    boolean wantNetCall = activeCall && SpatialCallManager.hasRemotePlayers();
+                                    if (wantNetCall) {
+                                        long netMaxFps = outW >= 1280 ? 20L : (outW >= 960 ? 25L : 30L);
+                                        long netIntervalNs = Math.max(10_000_000L, (1_000_000_000L / Math.min(capturedEffectiveFps, netMaxFps)) - 2_000_000L);
+                                        if ((state.lastNetSendNs == 0L || (frameNowNs - state.lastNetSendNs) >= netIntervalNs)
+                                            && state.netEncoding.compareAndSet(false, true)) {
+                                            try {
+                                                state.lastNetSendNs = frameNowNs;
+                                                if (state.lastNetOutW != outW || state.adaptiveCallQuality <= 0.0f) {
+                                                    state.lastNetOutW = outW;
+                                                    state.adaptiveCallQuality = outW <= 640 ? 0.62f : (outW <= 960 ? 0.54f : 0.48f);
+                                                }
+                                                int targetMaxBytes = (outW <= 640 ? 30 : (outW <= 960 ? 48 : 74)) * 1024;
+                                                float maxQ = outW <= 640 ? 0.72f : (outW <= 960 ? 0.62f : 0.56f);
+                                                float q = state.adaptiveCallQuality;
+                                                byte[] callJpeg = encodeAbgrJpegBytes(abgr, outW, outH, q);
+                                                if (callJpeg != null) {
+                                                    if (callJpeg.length > (int) (targetMaxBytes * 1.15)) {
+                                                        state.adaptiveCallQuality = Math.max(0.24f, q - 0.06f);
+                                                    } else if (callJpeg.length < (int) (targetMaxBytes * 0.72)) {
+                                                        state.adaptiveCallQuality = Math.min(maxQ, q + 0.025f);
+                                                    }
+                                                    if (callJpeg.length > 160 * 1024) {
+                                                        byte[] smaller = encodeAbgrJpegBytes(abgr, outW, outH, 0.26f);
+                                                        if (smaller != null) {
+                                                            callJpeg = smaller;
+                                                        }
+                                                    }
+                                                }
+                                                if (callJpeg != null && !s.isClosing && !s.isFullyClosed() && SpatialCallManager.isScreenInCall(s.getId())) {
+                                                    SpatialCallManager.onLocalCallCameraFrame(s.getId(), callJpeg);
+                                                }
+                                            } finally {
+                                                state.netEncoding.set(false);
+                                            }
+                                        }
+                                    }
+                                    if (sendMeet && s.voiceCamEnabled && s.browser != null) {
+                                        long meetIntervalNs = Math.max(10_000_000L, (1_000_000_000L / Math.max(1, capturedEffectiveFps)) - 2_000_000L);
+                                        if ((state.lastMeetSendNs == 0L || (frameNowNs - state.lastMeetSendNs) >= meetIntervalNs)
+                                            && state.meetEncoding.compareAndSet(false, true)) {
+                                            try {
+                                                state.lastMeetSendNs = frameNowNs;
+                                                if (state.lastMeetOutW != outW || state.adaptiveMeetQuality <= 0.0f) {
+                                                    state.lastMeetOutW = outW;
+                                                    state.adaptiveMeetQuality = outW <= 640 ? 0.72f : (outW <= 1280 ? 0.62f : 0.52f);
+                                                }
+                                                int targetMaxBytes = (outW <= 640 ? 42 : (outW <= 1280 ? 78 : 115)) * 1024;
+                                                float maxQ = outW <= 640 ? 0.78f : (outW <= 1280 ? 0.70f : 0.62f);
+                                                float q = state.adaptiveMeetQuality;
+                                                byte[] meetJpeg = encodeAbgrJpegBytes(abgr, outW, outH, q);
+                                                if (meetJpeg != null) {
+                                                    if (meetJpeg.length > (int) (targetMaxBytes * 1.15)) {
+                                                        state.adaptiveMeetQuality = Math.max(0.34f, q - 0.06f);
+                                                    } else if (meetJpeg.length < (int) (targetMaxBytes * 0.72)) {
+                                                        state.adaptiveMeetQuality = Math.min(maxQ, q + 0.025f);
+                                                    }
+                                                }
+                                                if (meetJpeg != null && !s.isClosing && !s.isFullyClosed() && s.voiceCamEnabled && s.browser != null) {
+                                                    String b64 = Base64.getEncoder().encodeToString(meetJpeg);
+                                                    SpatialBrowserKeyBridge.pushCamFrameBase64(s.browser, b64);
+                                                }
+                                            } finally {
+                                                state.meetEncoding.set(false);
+                                            }
+                                        }
+                                    }
                                 }
                             } finally {
-                                state.inFlight = false;
+                                slot.inFlight.set(false);
+                                state.pendingJobs.decrementAndGet();
                             }
                         });
-                    } catch (Throwable t) {
-                        state.inFlight = false;
-                    } finally {
-                        img.close();
+                    } catch (Throwable submitErr) {
+                        slot.inFlight.set(false);
+                        state.pendingJobs.decrementAndGet();
                     }
                 });
             } catch (Throwable t) {
-                state.inFlight = false;
+                slot.inFlight.set(false);
+                state.pendingJobs.decrementAndGet();
             } finally {
                 isCapturingCam = false;
                 captureCamPos = null;
+                activeCamRenderTarget = null;
+                captureTargetWidth = 0;
+                captureTargetHeight = 0;
+                SodiumCamIsolation.endCamCapture(mc, isoSnap);
                 try {
-                    mc.gameRenderer.mainCamera().update(mc.getDeltaTracker());
+                    mc.gameRenderer.mainCamera().update(dt);
                 } catch (Throwable ignored) {}
+                double camMs = Math.clamp((System.nanoTime() - camStartNs) * 1e-6, 0.2, 60.0);
+                emaCamRenderMs = emaCamRenderMs * 0.85 + camMs * 0.15;
             }
+            break; // Max 1 offscreen camera render per client frame
         }
     }
 
-    private static int[] downsampleNativeImage(NativeImage img, int outW, int outH) {
-        int srcW = img.getWidth();
-        int srcH = img.getHeight();
-        int[] out = new int[outW * outH];
-        if (srcW <= 0 || srcH <= 0) return out;
+    private static DownsamplePlan getOrCreatePlan(int srcW, int srcH, int outW, int outH) {
+        DownsamplePlan plan = cachedPlan;
+        if (plan != null && plan.srcW() == srcW && plan.srcH() == srcH && plan.outW() == outW && plan.outH() == outH) {
+            return plan;
+        }
+        double targetAspect = (double) outW / (double) outH;
+        double srcAspect = (double) srcW / (double) srcH;
+        int cropW, cropH, cropX, cropY;
+        if (srcAspect > targetAspect) {
+            cropH = srcH;
+            cropW = Math.max(1, Math.min(srcW, (int) Math.round(srcH * targetAspect)));
+            cropX = (srcW - cropW) / 2;
+            cropY = 0;
+        } else {
+            cropW = srcW;
+            cropH = Math.max(1, Math.min(srcH, (int) Math.round(srcW / targetAspect)));
+            cropX = 0;
+            cropY = (srcH - cropH) / 2;
+        }
+        int[] x0ByteOff = new int[outW];
+        int[] x1ByteOff = new int[outW];
+        int[] xFrac = new int[outW];
+        double scaleX = (double) cropW / (double) outW;
+        for (int x = 0; x < outW; x++) {
+            double fx = Math.clamp(cropX + (x + 0.5) * scaleX - 0.5, 0.0, Math.max(0, srcW - 1));
+            int x0 = (int) Math.floor(fx);
+            int x1 = Math.min(srcW - 1, x0 + 1);
+            x0ByteOff[x] = x0 * 4;
+            x1ByteOff[x] = x1 * 4;
+            xFrac[x] = (int) Math.round((fx - x0) * 256.0);
+        }
+        plan = new DownsamplePlan(srcW, srcH, outW, outH, cropW, cropH, cropY, x0ByteOff, x1ByteOff, xFrac);
+        cachedPlan = plan;
+        return plan;
+    }
+
+    /**
+     * Aspect-ratio center-crop + Y-flip + 2x2 box / fixed-point bilinear downsample from raw RGBA bytes to packed little-endian ABGR ints.
+     */
+    private static int[] downsampleBytesBilinear(byte[] rawBytes, int srcW, int srcH, int[] out, int outW, int outH) {
+        if (rawBytes == null || srcW <= 0 || srcH <= 0 || out == null || outW <= 0 || outH <= 0) return null;
+        if (rawBytes.length < srcW * srcH * 4 || out.length < outW * outH) return null;
+
+        final int rowStride = srcW * 4;
+        if (srcW == outW && srcH == outH) {
+            for (int y = 0; y < outH; y++) {
+                int glY = srcH - 1 - y;
+                int rowBase = glY * rowStride;
+                int outRow = y * outW;
+                for (int x = 0; x < outW; x++) {
+                    int idx = rowBase + x * 4;
+                    int r = rawBytes[idx] & 0xFF;
+                    int g = rawBytes[idx + 1] & 0xFF;
+                    int b = rawBytes[idx + 2] & 0xFF;
+                    out[outRow + x] = 0xFF000000 | (b << 16) | (g << 8) | r;
+                }
+            }
+            return out;
+        }
+
+        DownsamplePlan plan = getOrCreatePlan(srcW, srcH, outW, outH);
+        final int cropW = plan.cropW();
+        final int cropH = plan.cropH();
+        final int cropY = plan.cropY();
+        final int[] x0Off = plan.x0ByteOff();
+        final int[] x1Off = plan.x1ByteOff();
+        final int[] xFrac = plan.xFrac();
+        final double scaleY = (double) cropH / (double) outH;
+
+        if (cropW >= outW * 2 && cropH >= outH * 2) {
+            for (int y = 0; y < outH; y++) {
+                int srcY = cropY + (int) ((y + 0.25) * scaleY);
+                int y0 = Math.clamp(srcY, 0, srcH - 1);
+                int y1 = Math.min(srcH - 1, y0 + 1);
+                int glY0 = Math.clamp(srcH - 1 - y0, 0, srcH - 1);
+                int glY1 = Math.clamp(srcH - 1 - y1, 0, srcH - 1);
+                int row0Base = glY0 * rowStride;
+                int row1Base = glY1 * rowStride;
+                int outRow = y * outW;
+                for (int x = 0; x < outW; x++) {
+                    int ox0 = x0Off[x];
+                    int ox1 = x1Off[x];
+                    int i00 = row0Base + ox0;
+                    int i10 = row0Base + ox1;
+                    int i01 = row1Base + ox0;
+                    int i11 = row1Base + ox1;
+
+                    int r = ((rawBytes[i00] & 0xFF) + (rawBytes[i10] & 0xFF)
+                        + (rawBytes[i01] & 0xFF) + (rawBytes[i11] & 0xFF)) >>> 2;
+                    int g = ((rawBytes[i00 + 1] & 0xFF) + (rawBytes[i10 + 1] & 0xFF)
+                        + (rawBytes[i01 + 1] & 0xFF) + (rawBytes[i11 + 1] & 0xFF)) >>> 2;
+                    int b = ((rawBytes[i00 + 2] & 0xFF) + (rawBytes[i10 + 2] & 0xFF)
+                        + (rawBytes[i01 + 2] & 0xFF) + (rawBytes[i11 + 2] & 0xFF)) >>> 2;
+
+                    out[outRow + x] = 0xFF000000 | (b << 16) | (g << 8) | r;
+                }
+            }
+            return out;
+        }
 
         for (int y = 0; y < outH; y++) {
-            int sy = (y * srcH) / outH;
-            int row = y * outW;
+            double fy = Math.clamp(cropY + (y + 0.5) * scaleY - 0.5, 0.0, Math.max(0, srcH - 1));
+            int y0 = (int) Math.floor(fy);
+            int y1 = Math.min(srcH - 1, y0 + 1);
+            int yf = (int) Math.round((fy - y0) * 256.0);
+            int invYf = 256 - yf;
+
+            // GL/Vulkan framebuffer origin is bottom-left; top-down row 0 maps to srcH - 1
+            int glY0 = Math.clamp(srcH - 1 - y0, 0, srcH - 1);
+            int glY1 = Math.clamp(srcH - 1 - y1, 0, srcH - 1);
+            int row0Base = glY0 * rowStride;
+            int row1Base = glY1 * rowStride;
+            int outRow = y * outW;
+
             for (int x = 0; x < outW; x++) {
-                int sx = (x * srcW) / outW;
-                out[row + x] = img.getPixel(sx, sy);
+                int xf = xFrac[x];
+                int invXf = 256 - xf;
+                int w00 = invXf * invYf;
+                int w10 = xf * invYf;
+                int w01 = invXf * yf;
+                int w11 = xf * yf;
+
+                int ox0 = x0Off[x];
+                int ox1 = x1Off[x];
+                int i00 = row0Base + ox0;
+                int i10 = row0Base + ox1;
+                int i01 = row1Base + ox0;
+                int i11 = row1Base + ox1;
+
+                int r = ((rawBytes[i00] & 0xFF) * w00 + (rawBytes[i10] & 0xFF) * w10
+                    + (rawBytes[i01] & 0xFF) * w01 + (rawBytes[i11] & 0xFF) * w11) >>> 16;
+                int g = ((rawBytes[i00 + 1] & 0xFF) * w00 + (rawBytes[i10 + 1] & 0xFF) * w10
+                    + (rawBytes[i01 + 1] & 0xFF) * w01 + (rawBytes[i11 + 1] & 0xFF) * w11) >>> 16;
+                int b = ((rawBytes[i00 + 2] & 0xFF) * w00 + (rawBytes[i10 + 2] & 0xFF) * w10
+                    + (rawBytes[i01 + 2] & 0xFF) * w01 + (rawBytes[i11 + 2] & 0xFF) * w11) >>> 16;
+
+                out[outRow + x] = 0xFF000000 | (b << 16) | (g << 8) | r;
             }
         }
         return out;
     }
 
-    private static String encodeRgbJpegBase64(int[] pixels, int outW, int outH) {
+    private static byte[] encodeAbgrJpegBytes(int[] abgrPixels, int outW, int outH, float quality) {
+        JpegEncoderState enc = JPEG_ENCODER_STATE.get();
         try {
-            BufferedImage img = new BufferedImage(outW, outH, BufferedImage.TYPE_INT_RGB);
-            img.setRGB(0, 0, outW, outH, pixels, 0, outW);
-            ByteArrayOutputStream baos = new ByteArrayOutputStream(16384);
-            Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpeg");
-            if (writers.hasNext()) {
-                ImageWriter writer = writers.next();
-                ImageWriteParam param = writer.getDefaultWriteParam();
-                if (param.canWriteCompressed()) {
-                    param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
-                    param.setCompressionQuality(0.72f);
+            if (enc.img == null || enc.imgW != outW || enc.imgH != outH) {
+                enc.img = new BufferedImage(outW, outH, BufferedImage.TYPE_INT_RGB);
+                enc.imgPixels = ((DataBufferInt) enc.img.getRaster().getDataBuffer()).getData();
+                enc.imgW = outW;
+                enc.imgH = outH;
+            }
+            int len = Math.min(abgrPixels.length, enc.imgPixels.length);
+            int[] dst = enc.imgPixels;
+            for (int i = 0; i < len; i++) {
+                int p = abgrPixels[i];
+                dst[i] = ((p & 0xFF) << 16) | (p & 0xFF00) | ((p >>> 16) & 0xFF);
+            }
+            enc.baos.reset();
+
+            if (!enc.writerChecked) {
+                enc.writerChecked = true;
+                Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpeg");
+                if (writers.hasNext()) {
+                    enc.writer = writers.next();
+                    enc.param = enc.writer.getDefaultWriteParam();
+                    if (enc.param.canWriteCompressed()) {
+                        enc.param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+                        enc.param.setCompressionQuality(quality);
+                        enc.lastQuality = quality;
+                    }
                 }
-                try (MemoryCacheImageOutputStream mcios = new MemoryCacheImageOutputStream(baos)) {
-                    writer.setOutput(mcios);
-                    writer.write(null, new IIOImage(img, null, null), param);
+            } else if (enc.param != null && enc.param.canWriteCompressed() && Math.abs(enc.lastQuality - quality) > 0.01f) {
+                enc.param.setCompressionQuality(quality);
+                enc.lastQuality = quality;
+            }
+
+            if (enc.writer != null) {
+                try (MemoryCacheImageOutputStream mcios = new MemoryCacheImageOutputStream(enc.baos)) {
+                    enc.writer.setOutput(mcios);
+                    enc.writer.write(null, new IIOImage(enc.img, null, null), enc.param);
+                    mcios.flush();
                 } finally {
-                    writer.dispose();
+                    try {
+                        enc.writer.setOutput(null);
+                    } catch (Throwable ignored) {}
                 }
             } else {
-                ImageIO.write(img, "jpg", baos);
+                ImageIO.write(enc.img, "jpg", enc.baos);
             }
-            return Base64.getEncoder().encodeToString(baos.toByteArray());
+            return enc.baos.toByteArray();
         } catch (Throwable ignored) {
+            if (enc.writer != null) {
+                try {
+                    enc.writer.dispose();
+                } catch (Throwable ignored2) {}
+                enc.writer = null;
+                enc.writerChecked = false;
+            }
             return null;
         }
     }

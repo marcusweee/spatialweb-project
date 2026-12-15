@@ -53,6 +53,12 @@ public final class SpatialSessionManager {
         public int chromeColor;
         public float screenVolume;
         public float audioMaxDistance;
+        public String browserResMode;
+        public Boolean autoResolutionEnabled;
+        public int customBrowserWidth;
+        public int customBrowserHeight;
+        public int camResOrdinal = -1;
+        public int camFpsOrdinal = -1;
     }
 
     public static class WorldSessionData {
@@ -246,6 +252,27 @@ public final class SpatialSessionManager {
                 screen.chromeColor = d.chromeColor != 0 ? d.chromeColor : 0xFFFFFF;
                 if (d.screenVolume > 0.0f) screen.screenVolume = d.screenVolume;
                 if (d.audioMaxDistance > 0.0f) screen.audioMaxDistance = d.audioMaxDistance;
+                if (d.browserResMode != null && !d.browserResMode.isBlank()) {
+                    screen.browserResMode = SpatialScreen.BrowserResolutionMode.fromName(d.browserResMode);
+                    screen.autoResolutionEnabled = d.autoResolutionEnabled != null
+                        ? (d.autoResolutionEnabled && screen.browserResMode != SpatialScreen.BrowserResolutionMode.CUSTOM)
+                        : (screen.browserResMode != SpatialScreen.BrowserResolutionMode.CUSTOM);
+                    if (d.customBrowserWidth > 0) {
+                        screen.customBrowserWidth = Math.clamp(d.customBrowserWidth, SpatialScreen.MIN_BROWSER_WIDTH, SpatialScreen.MAX_BROWSER_WIDTH);
+                    }
+                    if (d.customBrowserHeight > 0) {
+                        screen.customBrowserHeight = Math.clamp(d.customBrowserHeight, SpatialScreen.MIN_BROWSER_HEIGHT, SpatialScreen.MAX_BROWSER_HEIGHT);
+                    }
+                    screen.syncBrowserSizeThrottled(true);
+                } else if (d.autoResolutionEnabled != null) {
+                    screen.autoResolutionEnabled = d.autoResolutionEnabled && screen.browserResMode != SpatialScreen.BrowserResolutionMode.CUSTOM;
+                }
+                if (d.camResOrdinal >= 0) {
+                    screen.camResolution = SpatialScreen.CamResolution.fromOrdinal(d.camResOrdinal);
+                }
+                if (d.camFpsOrdinal >= 0) {
+                    screen.camFps = SpatialScreen.CamFps.fromOrdinal(d.camFpsOrdinal);
+                }
 
                 SpatialManager.SCREENS.add(screen);
                 restoredCount++;
@@ -321,6 +348,12 @@ public final class SpatialSessionManager {
             d.chromeColor = s.chromeColor;
             d.screenVolume = s.screenVolume;
             d.audioMaxDistance = s.audioMaxDistance;
+            d.browserResMode = s.browserResMode != null ? s.browserResMode.name() : SpatialScreen.BrowserResolutionMode.MEDIUM.name();
+            d.autoResolutionEnabled = s.autoResolutionEnabled;
+            d.customBrowserWidth = s.customBrowserWidth;
+            d.customBrowserHeight = s.customBrowserHeight;
+            d.camResOrdinal = s.camResolution != null ? s.camResolution.ordinal() : 1;
+            d.camFpsOrdinal = s.camFps != null ? s.camFps.ordinal() : 1;
 
             session.screens.add(d);
         }
